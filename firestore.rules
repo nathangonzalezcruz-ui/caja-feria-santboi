@@ -1,0 +1,19 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Cada negocio entra con su propio código (una cuenta por negocio).
+    function isBiz(biz) {
+      return request.auth != null && request.auth.token.email == biz + '@negocios.caja-feria-santboi.app';
+    }
+    // Lista de negocios: solo nombres, visible para elegir negocio antes de poner el código.
+    match /directory/{biz} {
+      allow read: if true;
+      allow create, update: if isBiz(biz);
+      allow delete: if false;
+    }
+    // Datos de cada negocio: solo con su código.
+    match /businesses/{biz}/{rest=**} {
+      allow read, write: if isBiz(biz);
+    }
+  }
+}

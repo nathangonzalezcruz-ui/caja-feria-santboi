@@ -1,0 +1,2741 @@
+import { parseEuros, formatEuros, centsToInput, priceOrder, computeCash, paymentsOf, splitEqual } from './money.js';
+import * as db from './db.js';
+import { dayKey, dayLabel, timeLabel, fullLabel } from './time.js';
+import { settle, CAJA } from './settle.js';
+import { buildWorkbook } from './excel.js';
+import { computeStats } from './stats.js';
+import * as printer from './print.js';
+
+// Nube (Firebase) solo en la app publicada: no en la vista previa ni en las pruebas locales.
+const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(location.hostname) || /[?&]nube\b/.test(location.search));
+let cloud = null;                                   // módulo cargado bajo demanda
+async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
+
+export const APP_VERSION = '0.20.0 · nube';
+
+// Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
+const INITIAL_NAMES = [
+  'Cerveza', 'Agua', 'Coca-Cola', 'Combinado de ron', 'Combinado de ginebra', 'Aquarius',
+  'Vino blanco', 'Vino tinto', 'Migas', 'Queso', 'Gildas', 'Olivas', 'Fuet',
+  'Bocadillo de pulled pork', 'Bocadillo de lomo',
+  'Patatas', 'Combo 1', 'Combo 2', 'Alitas',
+];
+// Productos añadidos después de la carta inicial: se incorporan a cartas ya guardadas
+// (sin tocar precios existentes). Cada versión solo se aplica una vez.
+const CATALOG_ADDITIONS = [
+  { version: 2, products: [['p16', 'Patatas'], ['p17', 'Combo 1'], ['p18', 'Combo 2'], ['p19', 'Alitas']] },
+];
+const CATALOG_VERSION = 2;
+const initialProducts = () => INITIAL_NAMES.map((name, i) => ({
+  id: 'p' + String(i + 1).padStart(2, '0'), name, priceCents: null, costCents: null, visible: true,
+}));
+
+// Socios: porcentaje en centésimas de punto (2000 = 20,00 %), para no tener errores de redondeo.
+const PARTNER_NAMES = ['Susana', 'Loli', 'Nathan', 'Oscar', 'David'];
+const PARTNER_PCTS = [1250, 1250, 2500, 2500, 2500];   // Susana 12,5 %, Loli 12,5 %, Nathan 25 %, Oscar 25 %, David 25 %
+const defaultPartners = () => PARTNER_NAMES.map((name, i) => ({ id: 's' + (i + 1), name, pctBp: PARTNER_PCTS[i] }));
+
+/** Reparte 100 % a partes iguales; el resto de centésimas va a los primeros. */
+export function equalSplit(n) {
+  const base = Math.floor(10000 / n), extra = 10000 - base * n;
+  return Array.from({ length: n }, (_, i) => base + (i < extra ? 1 : 0));
+}
+function parsePct(text) {
+  const s = String(text).trim().replace('%', '').replace(',', '.');
+  if (!/^\d{1,3}(\.\d{0,2})?$/.test(s)) return null;
+  const v = Math.round(parseFloat(s) * 100);
+  return v >= 0 && v <= 10000 ? v : null;
+}
+const pctToInput = bp => (bp / 100).toFixed(2).replace(/\.?0+$/, '').replace('.', ',');
+const pctLabel = bp => pctToInput(bp) + ' %';
+
+// Precios inventados SOLO para la vista previa (nunca en la versión real).
+const DEMO_PRICES = { 'Cerveza': 300, 'Agua': 150, 'Coca-Cola': 250, 'Combinado de ron': 700, 'Combinado de ginebra': 700,
+  'Aquarius': 250, 'Vino blanco': 300, 'Vino tinto': 300, 'Migas': 600, 'Queso': 500, 'Gildas': 300, 'Olivas': 250, 'Fuet': 400,
+  'Bocadillo de pulled pork': 800, 'Bocadillo de lomo': 700, 'Patatas': 350, 'Combo 1': 1000, 'Combo 2': 1200, 'Alitas': 650 };
+
+const emptyCash = () => ({ givenText: '', tipMode: 'none', tipText: '', forTotal: null, target: 'given' });
+const newDraft = () => ({ lines: [], screen: 'order', method: null, cash: emptyCash(), saleId: null, notice: null, split: null, ticket: null });
+
+// Negocios de este dispositivo; cada uno guarda sus datos en una base de datos distinta.
+const DEFAULT_BUSINESSES = () => [
+  { id: 'feria', name: 'Caja Feria Sant Boi', dbName: 'caja-feria' },
+  { id: 'n2', name: 'Segundo negocio', dbName: 'caja-n2', provisional: true },
+];
+
+const state = {
+  business: null,        // negocio abierto (null = pantalla de elegir negocio)
+  businesses: [],
+  bizEdit: null,         // { id, name } renombrar o crear negocio
+  ready: false,
+  fatal: null,
+  view: 'sell',          // 'sell' | 'history' | 'settings'
+  sales: [],             // ventas cargadas (para historial)
+  salesLoaded: false,
+  histDay: null,         // null = todos los días
+  histMethod: 'all',     // 'all' | 'card' | 'cash'
+  openSaleId: null,      // venta abierta en detalle
+  modal: null,           // diálogo de confirmación
+  voiding: false,
+  exporting: false,
+  partnerDetail: null,   // socio abierto en el reparto (lista de sus gastos)
+  excelPreview: null,    // { wb, sheet, filename } vista previa antes de descargar
+  statsScope: null,      // null = toda la feria; id de jornada
+  statsSort: 'income',   // 'income' | 'units' | 'margin'
+  edition: null,         // { name } edición en curso
+  editions: [],          // ferias archivadas
+  compEdit: null,        // { productId, comps: {id: qty} } edición de lo que lleva un combo
+  compareWith: null,     // id de edición archivada a comparar
+  linePrice: null,       // { productId, text } precio especial de una línea del pedido
+  partners: [],          // socios guardados
+  partnersForm: null,    // edición en curso [{id,name,pctText}]
+  days: [],              // jornadas: apertura y cierre de caja
+  expenses: [],          // gastos pagados por los socios
+  me: null,              // socio que usa este móvil (para apuntar gastos)
+  expenseForm: null,     // { partnerId, text, concept, saving }
+  expenseEdit: null,     // { id, partnerId, text, concept, saving } edición de un gasto
+  dayForm: null,         // { mode: 'open'|'close', text, note, summary, saving, result }
+  products: [],
+  draft: newDraft(),
+  sheetOpen: false,      // pedido desplegado en pantallas estrechas (iPhone)
+  saving: false,
+  lastSale: null,        // venta recién guardada (pantalla de confirmación)
+  persisted: false,
+  salesCount: 0,
+  estimate: null,
+};
+
+const $app = () => document.getElementById('app');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+// ---------- Guardado ----------
+function saveDraft() {
+  db.kvSet('draft', state.draft).catch(err => showError('No se ha podido guardar el pedido en curso: ' + err.message));
+}
+function saveProducts() {
+  return db.kvSet('products', state.products).catch(err => showError('No se han podido guardar los productos: ' + err.message));
+}
+
+let toastTimer = null;
+function toast(msg, kind = '') {
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.className = 'toast show ' + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = 'toast'; }, 2600);
+}
+function showError(msg) { toast(msg, 'error'); console.error(msg); }
+
+// ---------- Lógica del pedido ----------
+function order() { return priceOrder(state.draft.lines, state.products); }
+
+function addToOrder(productId) {
+  const p = state.products.find(x => x.id === productId);
+  if (!p) return;
+  if (p.priceCents === null) { toast(`«${p.name}»: precio pendiente. Ponlo en Ajustes.`, 'error'); return; }
+  const line = state.draft.lines.find(l => l.productId === productId);
+  if (line) line.qty += 1; else state.draft.lines.push({ productId, qty: 1 });
+  saveDraft();
+  render();
+}
+function changeQty(productId, delta) {
+  const line = state.draft.lines.find(l => l.productId === productId);
+  if (!line) return;
+  line.qty += delta;
+  if (line.qty <= 0) state.draft.lines = state.draft.lines.filter(l => l !== line);
+  saveDraft();
+  render();
+}
+function removeLine(productId) {
+  state.draft.lines = state.draft.lines.filter(l => l.productId !== productId);
+  saveDraft();
+  render();
+}
+function cancelOrder() {
+  if (!state.draft.lines.length) return;
+  state.modal = {
+    title: '¿Cancelar este pedido?',
+    html: '<p>Se quitarán todos los productos. <strong>No se registra ninguna venta.</strong></p>',
+    confirmLabel: 'Sí, cancelar pedido', cancelLabel: 'No, seguir', danger: true,
+    onConfirm: () => {
+      state.modal = null;
+      state.draft = newDraft();
+      state.sheetOpen = false;
+      saveDraft();
+      render();
+      toast('Pedido cancelado. No se ha registrado ninguna venta.');
+    },
+  };
+  render();
+}
+
+/** Importe que se está cobrando ahora: el total, o la parte activa si la cuenta está dividida. */
+function payTotal() {
+  const sp = state.draft.split;
+  if (sp && sp.active !== null && sp.parts[sp.active]) return sp.parts[sp.active].amountCents;
+  return order().totalCents;
+}
+const paidParts = () => (state.draft.split ? state.draft.split.parts.filter(p => p.payment).length : 0);
+/** Si el total cambió, la división ya no vale (solo puede pasar si no hay partes cobradas). */
+function syncSplitWithTotal(totalCents) {
+  const sp = state.draft.split;
+  if (sp && sp.forTotal !== totalCents && !sp.parts.some(p => p.payment)) {
+    state.draft.split = null; state.draft.method = null; state.draft.cash = emptyCash();
+    state.draft.notice = 'El importe del pedido ha cambiado: se ha quitado la división de la cuenta.';
+    saveDraft();
+  }
+}
+/** Si el importe del pedido ha cambiado desde que se escribió el efectivo, borra esos datos. */
+function syncCashWithTotal(totalCents) {
+  const c = state.draft.cash;
+  if (c.forTotal !== null && c.forTotal !== totalCents) {
+    state.draft.cash = emptyCash();
+    state.draft.notice = 'El importe del pedido ha cambiado: se han borrado los datos de efectivo. Vuelve a introducirlos.';
+    saveDraft();
+  }
+}
+
+function goCheckout() {
+  const o = order();
+  if (!o.canCharge) { if (o.problems.length) toast(o.problems[0], 'error'); return; }
+  state.draft.screen = 'checkout';
+  if (!state.draft.saleId) state.draft.saleId = uuid();
+  state.draft.notice = null;
+  syncSplitWithTotal(o.totalCents);
+  syncCashWithTotal(payTotal());
+  state.sheetOpen = false;
+  saveDraft();
+  render();
+}
+function backToOrder() {
+  if (paidParts()) {
+    state.modal = { title: 'Hay partes ya cobradas', html: '<p>Para cambiar el pedido, primero deshaz las partes cobradas (y devuelve ese dinero si hace falta).</p>', confirmLabel: 'Entendido', noCancel: true, onConfirm: () => { state.modal = null; render(); } };
+    render(); return;
+  }
+  if (state.draft.split) { state.draft.split = null; state.draft.method = null; state.draft.cash = emptyCash(); }
+  state.draft.screen = 'order';
+  state.draft.notice = null;
+  saveDraft();
+  render();
+}
+function selectMethod(m) {
+  if (state.draft.method === m) return;
+  state.draft.method = m;
+  state.draft.cash = emptyCash();   // los datos de efectivo no valen para tarjeta (ni al revés)
+  state.draft.notice = null;
+  saveDraft();
+  render();
+}
+
+function cashCalc(totalCents) {
+  const c = state.draft.cash;
+  // Sin importe escrito = te lo dan exacto: se puede cobrar directamente, sin cambio ni propina.
+  if (!String(c.givenText || '').trim()) {
+    return { ...computeCash({ totalCents, givenCents: totalCents, tipMode: 'none', tipPartialCents: null }), exact: true };
+  }
+  return computeCash({
+    totalCents,
+    givenCents: parseEuros(c.givenText),
+    tipMode: c.tipMode,
+    tipPartialCents: parseEuros(c.tipText),
+  });
+}
+
+async function confirmSale() {
+  if (state.saving) return;                    // evita la doble pulsación
+  const o = order();
+  const sp = state.draft.split;
+  if (!o.canCharge || state.draft.screen !== 'checkout') return;
+  if (sp ? !sp.parts.every(p => p.payment) : !state.draft.method) return;
+  let cash = null;
+  if (!sp && state.draft.method === 'cash') {
+    cash = cashCalc(o.totalCents);
+    if (!cash.valid) { toast(cash.error, 'error'); return; }
+  }
+  state.saving = true;
+  const btn = document.getElementById('confirmBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+
+  // Número de pedido: 1, 2, 3… y vuelve a empezar cada día (hora de Madrid)
+  const nowIso = new Date().toISOString();
+  const today = dayKey(nowIso);
+  let seq = null;
+  try { seq = await db.kvGet('orderSeq'); } catch { seq = null; }
+  const orderNo = (seq && seq.day === today ? seq.n : 0) + 1;
+
+  const sale = {
+    id: state.draft.saleId || uuid(),
+    createdAt: nowIso,
+    orderNo,
+    items: o.lines.map(l => ({
+      productId: l.productId, name: l.name, qty: l.qty,
+      unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents,
+      unitCostCents: l.unitCostCents ?? null,     // coste en ese momento (null = falta)
+      components: componentsSnapshot(l.productId), // lo que lleva (si es un combo), tal y como está ahora
+      listPriceCents: l.listPriceCents ?? null,   // precio normal de la carta en ese momento
+      special: !!l.special, discountCents: l.discountCents || 0,
+    })),
+    discountCents: o.discountCents || 0,          // total de descuentos (precio normal − precio cobrado)
+    totalCents: o.totalCents,                     // ingresos por productos (sin propina)
+    method: sp ? 'split' : state.draft.method,    // 'card' | 'cash' | 'split' (cuenta dividida)
+    tipCents: sp ? sp.parts.reduce((a, p) => a + p.payment.tipCents, 0) : cash ? cash.tipCents : 0,
+    cashGivenCents: cash ? cash.givenCents : null,
+    changeCents: cash ? cash.changeCents : null,
+    payments: sp ? sp.parts.map(p => ({ ...p.payment })) : undefined,   // un pago por parte
+    status: 'valid',
+    dayId: currentDay()?.id || null,
+    voidedAt: null,
+    voidReason: '',
+    updatedAt: null,
+    appVersion: APP_VERSION,
+  };
+  // Comanda para la pantalla de cocina: solo los productos que son comida
+  if (state.kitchen.enabled) {
+    const idx = sale.items.map((it, i) => isFood(it.productId) ? i : -1).filter(i => i >= 0);
+    if (idx.length) sale.kitchen = { lines: idx.map(i => ({ i, done: false })), doneAt: null };
+  }
+  const wantTicket = state.printing.enabled && ticketWanted(o);
+  try {
+    const empty = newDraft();
+    const { duplicate } = await db.saveSaleAndClearDraft(sale, empty);
+    if (!duplicate) { try { await db.kvSet('orderSeq', { day: today, n: orderNo }); } catch { /* no bloquea la venta */ } }
+    state.draft = empty;
+    state.lastSale = sale;
+    state.printStatus = null;
+    if (!duplicate && state.printing.enabled) {
+      if (wantTicket) printSale(sale, true); else state.printStatus = { saleId: sale.id, kind: 'none' };
+    }
+    state.salesCount += duplicate ? 0 : 1;
+    if (!duplicate && state.salesLoaded) state.sales.push(sale);
+    render();
+  } catch (err) {
+    showError('NO se ha guardado la venta: ' + err.message + '. El pedido sigue abierto.');
+    render();
+  } finally {
+    state.saving = false;
+  }
+}
+
+// ---------- Tickets (solo si el negocio imprime) ----------
+/** ¿Este producto lleva ticket? Sí si está marcado como comida o si es un combo que lleva comida. */
+function isFood(productId, seen = new Set()) {
+  const p = state.products.find(x => x.id === productId);
+  if (!p || seen.has(productId)) return false;
+  if (p.food) return true;
+  seen.add(productId);
+  return (p.components || []).some(c => isFood(c.productId, seen));
+}
+function saleNeedsTicket(sale) {
+  return sale.items.some(i => isFood(i.productId) || (i.components || []).some(c => isFood(c.productId)));
+}
+function orderHasFood(o) { return o.lines.some(l => isFood(l.productId)); }
+/** ¿Se imprime ticket para este pedido? Lo elegido en el cobro manda; si no, «siempre» o «si lleva comida». */
+function ticketWanted(o) {
+  const d = state.draft.ticket;
+  if (d === true || d === false) return d;
+  return state.printing.always || orderHasFood(o);
+}
+function renderTicketToggle(o) {
+  if (!state.printing.enabled) return '';
+  const on = ticketWanted(o);
+  const why = state.draft.ticket !== null ? 'elegido para este pedido' : state.printing.always ? 'ticket siempre activado' : orderHasFood(o) ? 'lleva comida' : 'solo bebida';
+  return `<button class="ticket-toggle ${on ? 'on' : ''}" data-action="ticket-toggle" aria-pressed="${on}">
+    <span>🖨 Ticket: <strong>${on ? 'Sí' : 'No'}</strong></span><small>${why} · toca para ${on ? 'quitarlo' : 'imprimirlo'}</small></button>`;
+}
+async function printSale(sale, auto) {
+  state.printStatus = { saleId: sale.id, kind: 'printing' };
+  render();
+  try {
+    await printer.send(printer.buildTicket(sale, { title: state.business.name }));
+    state.printStatus = { saleId: sale.id, kind: 'ok' };
+    if (!auto) toast(`Ticket del pedido ${sale.orderNo ?? ''} impreso.`);
+  } catch (err) {
+    state.printStatus = { saleId: sale.id, kind: 'error', msg: err.message };
+    if (!auto) toast('No se ha podido imprimir: ' + err.message, 'error');
+  }
+  render();
+}
+async function setPrinting(enabled, always = state.printing.always) {
+  state.printing = { enabled, always };
+  await db.kvSet('printing', state.printing);
+  render();
+}
+async function connectPrinter() {
+  state.printBusy = true; render();
+  try { const name = await printer.connect(); toast('Impresora conectada: ' + name); }
+  catch (err) { if (err && err.name !== 'NotFoundError') toast('No se ha podido conectar: ' + err.message, 'error'); }
+  state.printBusy = false; render();
+}
+async function testPrint() {
+  try { await printer.send(printer.buildTestTicket({ title: state.business.name })); toast('Ticket de prueba enviado.'); }
+  catch (err) { toast('No se ha podido imprimir: ' + err.message, 'error'); }
+}
+function renderPrintStatus(s) {
+  if (!state.printing.enabled) return '';
+  const st = state.printStatus && state.printStatus.saleId === s.id ? state.printStatus : null;
+  if (!st) return '';
+  if (st.kind === 'none') return '<p class="print-st muted">Sin ticket.</p>';
+  if (st.kind === 'printing') return '<p class="print-st">🖨 Imprimiendo ticket…</p>';
+  if (st.kind === 'ok') return '<p class="print-st ok">🖨 Ticket impreso</p>';
+  return `<div class="print-st err">⚠ No se ha impreso el ticket: ${esc(st.msg)}<br>
+    <button class="btn small" data-action="reprint" data-id="${esc(s.id)}">Reintentar</button></div>`;
+}
+function renderPrintCard() {
+  const on = state.printing.enabled;
+  const foodCount = state.products.filter(p => isFood(p.id)).length;
+  const supported = printer.usbSupported();
+  const connected = supported && printer.isConnected();
+  return `
+    <section class="card print-card">
+      <h2>🖨 Tickets</h2>
+      <p class="hint">¿Este negocio imprime tickets? Si eliges «No», no aparecerá nada de impresora en la app.</p>
+      <div class="seg">
+        <button class="seg-btn ${on ? 'sel' : ''}" data-action="print-enable" data-on="1">Sí, imprime</button>
+        <button class="seg-btn ${!on ? 'sel' : ''}" data-action="print-enable" data-on="0">No imprime</button>
+      </div>
+      ${on ? `
+      <p class="hint">El ticket sale <strong>al confirmar el cobro</strong>, normalmente <strong>solo si el pedido lleva comida</strong>. Lleva el número de pedido en grande para llamar al cliente.
+        Marca en la carta qué productos son comida (casilla «🍔 Comida»). Un combo cuenta como comida si lleva algo marcado.</p>
+      <p class="hint">${foodCount ? `✓ ${foodCount} producto(s) cuentan como comida.` : '⚠ Ningún producto marcado como comida: no se imprimirá ningún ticket.'}</p>
+      <p class="sub-q"><strong>Ticket siempre</strong> (también solo bebida), por ejemplo en un rato con mucha bebida:</p>
+      <div class="seg">
+        <button class="seg-btn ${state.printing.always ? 'sel' : ''}" data-action="print-always" data-on="1">Siempre</button>
+        <button class="seg-btn ${!state.printing.always ? 'sel' : ''}" data-action="print-always" data-on="0">Solo con comida</button>
+      </div>
+      <p class="hint">En cada cobro puedes cambiarlo para ese pedido con el botón «🖨 Ticket».</p>
+      ${!supported ? `<p class="warn-box">Este aparato o navegador no puede usar la impresora USB${window.__CAJA_PREVIEW ? ' (en la vista previa está bloqueado)' : ''}. Hay que usar <strong>Chrome en la tablet Android</strong> con la impresora conectada por cable.</p>` : `
+      <p>Impresora: <strong>${connected ? esc(printer.printerName()) + ' ✓ conectada' : 'no conectada en este aparato'}</strong></p>
+      <div class="btn-row">
+        <button class="btn" data-action="print-connect" ${state.printBusy ? 'disabled' : ''}>${connected ? 'Cambiar impresora' : 'Conectar impresora'}</button>
+        <button class="btn" data-action="print-test" ${connected ? '' : 'disabled'}>Ticket de prueba</button>
+      </div>`}` : ''}
+    </section>`;
+}
+
+// ---------- Pantalla de cocina ----------
+function localGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function localSet(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* sin almacenamiento */ } }
+async function setKitchen(enabled) {
+  state.kitchen = { enabled };
+  await db.kvSet('kitchen', state.kitchen);
+  if (!enabled) { state.kitchenOnly = false; localSet('caja-cocina-' + state.business.id, null); if (state.view === 'kitchen') state.view = 'settings'; }
+  render();
+}
+function setKitchenOnly(on) {
+  state.kitchenOnly = on;
+  localSet('caja-cocina-' + state.business.id, on ? '1' : null);
+  state.view = on ? 'kitchen' : 'sell';
+  kitchenWatch();
+  render();
+}
+function renderKitchenCard() {
+  const on = state.kitchen.enabled;
+  const foodCount = state.products.filter(p => isFood(p.id)).length;
+  return `
+    <section class="card kitchen-card">
+      <h2>👨‍🍳 Pantalla de cocina</h2>
+      <p class="hint">Un iPad o tablet en cocina donde salen las comandas con comida al cobrar. Cocina marca lo que va saliendo.</p>
+      <div class="seg two">
+        <button class="seg-btn ${on ? 'sel' : ''}" data-action="kitchen-enable" data-on="1">Sí, hay cocina</button>
+        <button class="seg-btn ${!on ? 'sel' : ''}" data-action="kitchen-enable" data-on="0">No</button>
+      </div>
+      ${on ? `<p class="hint">${foodCount ? `✓ ${foodCount} producto(s) cuentan como comida (casilla «🍔 Comida» de la carta).` : '⚠ Marca en la carta qué productos son comida: si no, no llegará nada a cocina.'}
+        Aparece la pestaña <strong>Cocina</strong>. En el aparato de cocina, ábrela y pulsa «Solo cocina».</p>` : ''}
+    </section>`;
+}
+function kitchenOrders() {
+  return state.sales.filter(s => s.kitchen && s.status !== 'void');
+}
+function minsAgo(iso) { return Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000)); }
+function renderKitchen() {
+  if (!state.kitchen.enabled) return '<p class="empty">La pantalla de cocina está desactivada en Ajustes.</p>';
+  if (!state.salesLoaded) return '<div class="loading">Cargando comandas…</div>';
+  const all = kitchenOrders();
+  const pending = all.filter(s => !s.kitchen.doneAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const done = all.filter(s => s.kitchen.doneAt).sort((a, b) => b.kitchen.doneAt.localeCompare(a.kitchen.doneAt)).slice(0, 6);
+  const card = s => {
+    const m = minsAgo(s.createdAt);
+    return `
+    <article class="kcard ${m >= 15 ? 'late' : m >= 8 ? 'warn' : ''}">
+      <header><span class="k-no">${s.orderNo ?? '—'}</span><span class="k-age">${m === 0 ? 'ahora' : `hace ${m} min`}</span></header>
+      <ul>${s.kitchen.lines.map(l => { const it = s.items[l.i]; if (!it) return ''; const comps = (it.components || []).filter(c => isFood(c.productId));
+        return `<li><button class="kline ${l.done ? 'done' : ''}" data-action="k-line" data-id="${esc(s.id)}" data-i="${l.i}">
+          <span class="k-qty">${it.qty}</span><span class="k-name">${esc(it.name)}${comps.length ? `<small>${comps.map(c => `${c.qty * it.qty} ${esc(c.name)}`).join(' · ')}</small>` : ''}</span><span class="k-tick">${l.done ? '✓' : ''}</span></button></li>`; }).join('')}</ul>
+      <button class="btn primary full k-all" data-action="k-all" data-id="${esc(s.id)}">✓ Ha salido todo</button>
+    </article>`;
+  };
+  return `
+  <div class="kitchen">
+    <div class="k-bar">
+      <strong>${pending.length ? `${pending.length} comanda${pending.length === 1 ? '' : 's'} pendiente${pending.length === 1 ? '' : 's'}` : 'Sin comandas pendientes'}</strong>
+      <button class="btn small ${kitchenAudio ? '' : 'dark'}" data-action="k-sound">${kitchenAudio ? '🔔 Sonido activado' : '🔕 Activar sonido'}</button>
+      ${state.kitchenOnly ? '<button class="btn small" data-action="k-only" data-on="0">Salir de solo cocina</button>' : '<button class="btn small" data-action="k-only" data-on="1">⛶ Solo cocina</button>'}
+    </div>
+    <p class="hint">Toca un producto cuando salga (queda tachado). Cuando sale todo, la comanda pasa a «Ya servidas».</p>
+    ${pending.length ? `<div class="kgrid">${pending.map(card).join('')}</div>` : '<p class="empty k-empty">No hay comandas pendientes 👌</p>'}
+    ${done.length ? `<h3 class="k-sub">Ya servidas</h3><ul class="kdone">${done.map(s => `<li><span>Pedido <strong>${s.orderNo ?? '—'}</strong> · ${esc(s.kitchen.lines.map(l => s.items[l.i] ? `${s.items[l.i].qty} ${s.items[l.i].name}` : '').join(', '))}</span>
+      <button class="btn small" data-action="k-undo" data-id="${esc(s.id)}">Deshacer</button></li>`).join('')}</ul>` : ''}
+  </div>`;
+}
+async function kitchenPatch(id, fn) {
+  try {
+    const u = await db.patchSale(id, s => ({ kitchen: fn(JSON.parse(JSON.stringify(s.kitchen))) }));
+    if (u) { const i = state.sales.findIndex(x => x.id === id); if (i >= 0) state.sales[i] = u; }
+    render();
+  } catch (err) { showError('No se ha podido guardar en cocina: ' + err.message); }
+}
+function kitchenToggleLine(id, i) {
+  kitchenPatch(id, k => {
+    const l = k.lines.find(x => x.i === i); if (l) l.done = !l.done;
+    k.doneAt = k.lines.every(x => x.done) ? new Date().toISOString() : null;
+    return k;
+  });
+}
+function kitchenAllDone(id) { kitchenPatch(id, k => { k.lines.forEach(l => { l.done = true; }); k.doneAt = new Date().toISOString(); return k; }); }
+function kitchenUndo(id) { kitchenPatch(id, k => { k.lines.forEach(l => { l.done = false; }); k.doneAt = null; return k; }); }
+
+// Sonido de comanda nueva (el navegador exige un toque para activar el audio).
+let kitchenAudio = null, kitchenSeen = null, kitchenTimer = null, wakeLock = null;
+function enableSound() {
+  try { kitchenAudio = kitchenAudio || new (window.AudioContext || window.webkitAudioContext)(); kitchenAudio.resume(); beep(); }
+  catch { kitchenAudio = null; toast('Este aparato no permite sonido.', 'error'); }
+  render();
+}
+function beep() {
+  if (!kitchenAudio) return;
+  const t0 = kitchenAudio.currentTime;
+  [0, 0.25, 0.5].forEach((dt, n) => {
+    const o = kitchenAudio.createOscillator(), g = kitchenAudio.createGain();
+    o.frequency.value = n === 2 ? 1320 : 880; o.type = 'sine';
+    g.gain.setValueAtTime(0.0001, t0 + dt); g.gain.exponentialRampToValueAtTime(0.5, t0 + dt + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.2);
+    o.connect(g); g.connect(kitchenAudio.destination); o.start(t0 + dt); o.stop(t0 + dt + 0.22);
+  });
+}
+/** Recuerda qué comandas había; si aparece una nueva pendiente, suena. */
+function kitchenNoteSeen() {
+  if (!state.kitchen.enabled) return;
+  const ids = kitchenOrders().filter(s => !s.kitchen.doneAt).map(s => s.id);
+  if (kitchenSeen && state.view === 'kitchen' && ids.some(id => !kitchenSeen.has(id))) { beep(); }
+  kitchenSeen = new Set([...(kitchenSeen || []), ...ids]);
+}
+function kitchenWatch() {
+  const active = state.view === 'kitchen' && state.kitchen.enabled;
+  if (active && !kitchenTimer) {
+    kitchenTimer = setInterval(async () => {
+      if (state.view !== 'kitchen') return;
+      try {
+        const fresh = await db.getAllSales();
+        const sig = x => x.map(s => s.id + (s.status) + JSON.stringify(s.kitchen || '')).join('|');
+        const changed = sig(fresh) !== sig(state.sales);
+        state.sales = fresh; state.salesLoaded = true;
+        kitchenNoteSeen();
+        if (!state.modal && !state.openSaleId) render();   // también actualiza «hace X min»
+        void changed;
+      } catch { /* reintenta en la siguiente vuelta */ }
+    }, 3000);
+    try { navigator.wakeLock && navigator.wakeLock.request('screen').then(l => { wakeLock = l; }).catch(() => {}); } catch { /* sin bloqueo de pantalla */ }
+  } else if (!active && kitchenTimer) {
+    clearInterval(kitchenTimer); kitchenTimer = null;
+    try { wakeLock && wakeLock.release(); } catch { /* nada */ } wakeLock = null;
+  }
+}
+
+// ---------- Ajustes de productos ----------
+function updateProductField(id, field, raw, inputEl) {
+  const p = state.products.find(x => x.id === id);
+  if (!p) return;
+  if (field === 'name') {
+    const v = raw.trim();
+    if (!v) { inputEl.value = p.name; toast('El nombre no puede quedar vacío.', 'error'); return; }
+    p.name = v;
+  } else if (field === 'priceCents' || field === 'costCents') {
+    if (raw.trim() === '') { p[field] = null; }
+    else {
+      const c = parseEuros(raw);
+      if (c === null) { inputEl.classList.add('invalid'); toast('Importe no válido. Ejemplo: 3,50', 'error'); return; }
+      p[field] = c;
+      inputEl.value = centsToInput(c);
+    }
+    inputEl.classList.remove('invalid');
+  } else if (field === 'visible') {
+    p.visible = !!raw;
+  } else if (field === 'food') {
+    p.food = !!raw;
+    saveProducts();
+    render();          // actualiza el recuento de la tarjeta de tickets
+    return;
+  }
+  saveProducts();
+  renderSettingsStatus(id);
+}
+function moveProduct(id, dir) {
+  const i = state.products.findIndex(x => x.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= state.products.length) return;
+  [state.products[i], state.products[j]] = [state.products[j], state.products[i]];
+  saveProducts();
+  render();
+}
+function addProduct() {
+  state.products.push({ id: 'p-' + uuid().slice(0, 8), name: 'Nuevo producto', priceCents: null, costCents: null, visible: true });
+  saveProducts();
+  render();
+  const inputs = document.querySelectorAll('.prod-row input[data-field="name"]');
+  const last = inputs[inputs.length - 1];
+  if (last) { last.focus(); last.select(); }
+}
+function deleteProduct(id) {
+  const p = state.products.find(x => x.id === id);
+  if (!p) return;
+  state.modal = {
+    title: `¿Eliminar «${p.name}»?`,
+    html: '<p>Las ventas ya registradas lo conservan. Si solo quieres que no salga en la pantalla de venta, desmarca «Visible».</p>',
+    confirmLabel: 'Eliminar', danger: true,
+    onConfirm: () => {
+      state.modal = null;
+      state.products = state.products.filter(x => x.id !== id);
+      if (state.draft.lines.some(l => l.productId === id)) {
+        state.draft.lines = state.draft.lines.filter(l => l.productId !== id);
+        if (state.draft.screen === 'checkout') state.draft.screen = 'order';
+        saveDraft();
+      }
+      saveProducts();
+      render();
+    },
+  };
+  render();
+}
+
+// ---------- Socios ----------
+function partnersFormFromSaved() {
+  return state.partners.map(p => ({ id: p.id, name: p.name, pctText: pctToInput(p.pctBp) }));
+}
+function validatePartners(form) {
+  const errors = [];
+  const names = form.map(f => f.name.trim());
+  if (form.length < 1) errors.push('Tiene que haber al menos un socio.');
+  if (names.some(n => !n)) errors.push('Todos los socios necesitan un nombre.');
+  if (new Set(names.map(n => n.toLowerCase())).size !== names.length) errors.push('Hay nombres repetidos.');
+  const pcts = form.map(f => parsePct(f.pctText));
+  if (pcts.some(p => p === null)) errors.push('Algún porcentaje no es válido (ejemplo: 20 o 22,5).');
+  const sum = pcts.reduce((a, p) => a + (p || 0), 0);
+  if (!pcts.some(p => p === null) && sum !== 10000) errors.push(`Los porcentajes suman ${pctLabel(sum)}: deben sumar 100 %.`);
+  return { ok: errors.length === 0, errors, sum, pcts };
+}
+function renderPartnersCard() {
+  const form = state.partnersForm || partnersFormFromSaved();
+  const v = validatePartners(form);
+  const dirty = !!state.partnersForm;
+  return `
+  <section class="card" id="partnersCard">
+    <h2>Socios y reparto</h2>
+    <p class="hint">Nombre y porcentaje de beneficio de cada socio. Al final, cada uno recupera lo que pagó y se lleva su porcentaje del beneficio (propinas incluidas).
+      Los porcentajes tienen que sumar 100 %.</p>
+    <div class="partner-list">
+      ${form.map((f, i) => `
+      <div class="partner-row">
+        <label class="f-name"><span>Nombre</span><input type="text" value="${esc(f.name)}" data-pform="name" data-i="${i}"></label>
+        <label class="f-pct"><span>Porcentaje</span><span class="pct-wrap"><input type="text" inputmode="decimal" value="${esc(f.pctText)}" data-pform="pct" data-i="${i}"><b>%</b></span></label>
+        <button class="rm" data-action="partner-remove" data-i="${i}" aria-label="Quitar socio" ${form.length <= 1 ? 'disabled' : ''}>🗑</button>
+      </div>`).join('')}
+    </div>
+    <p id="partnersStatus" class="${v.ok ? 'ok-text' : 'warn-text'}">${v.ok ? `✓ Suman 100 %${dirty ? ' · cambios sin guardar' : ''}` : esc(v.errors[0])}</p>
+    <div class="partner-btns">
+      <button class="btn" data-action="partner-add">+ Añadir socio</button>
+      <button class="btn" data-action="partner-equal">Repartir a partes iguales</button>
+      ${dirty ? '<button class="btn" data-action="partner-discard">Descartar cambios</button>' : ''}
+      <button id="partnersSave" class="btn primary" data-action="partner-save" ${dirty && v.ok ? '' : 'disabled'}>Guardar socios</button>
+    </div>
+  </section>`;
+}
+function updatePartnersStatus() {
+  const form = state.partnersForm; if (!form) return;
+  const v = validatePartners(form);
+  const st = document.getElementById('partnersStatus');
+  if (st) { st.className = v.ok ? 'ok-text' : 'warn-text'; st.textContent = v.ok ? '✓ Suman 100 % · cambios sin guardar' : v.errors[0]; }
+  const b = document.getElementById('partnersSave'); if (b) b.disabled = !v.ok;
+}
+function partnerAction(a, el) {
+  if (!state.partnersForm) state.partnersForm = partnersFormFromSaved();
+  const f = state.partnersForm;
+  if (a === 'partner-add') { f.push({ id: 's-' + uuid().slice(0, 8), name: '', pctText: '0' }); }
+  else if (a === 'partner-remove') { f.splice(parseInt(el.dataset.i, 10), 1); }
+  else if (a === 'partner-equal') { equalSplit(f.length).forEach((bp, i) => { f[i].pctText = pctToInput(bp); }); }
+  else if (a === 'partner-discard') { state.partnersForm = null; }
+  else if (a === 'partner-save') {
+    const v = validatePartners(f);
+    if (!v.ok) { toast(v.errors[0], 'error'); return; }
+    state.partners = f.map((x, i) => ({ id: x.id, name: x.name.trim(), pctBp: v.pcts[i] }));
+    state.partnersForm = null;
+    db.kvSet('partners', state.partners).then(() => toast('Socios guardados.')).catch(err => showError('No se han podido guardar los socios: ' + err.message));
+  }
+  render();
+}
+
+// ---------- Pintado de pantallas ----------
+// Recuerda dónde estaba cada zona con scroll para no volver arriba al repintar.
+function scrollKeyOf(el) {
+  const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(c => !['active', 'sel', 'open'].includes(c)).sort().join('.') : '';
+  return el.tagName + '.' + cls;
+}
+function captureScroll(app) {
+  const list = [];
+  const seen = {};
+  app.querySelectorAll('*').forEach(el => {
+    if (el.scrollTop > 0 || el.scrollLeft > 0) {
+      const k = scrollKeyOf(el); seen[k] = (seen[k] || 0);
+      list.push({ k, n: seen[k]++, top: el.scrollTop, left: el.scrollLeft });
+    } else { const k = scrollKeyOf(el); seen[k] = (seen[k] || 0) + 1; }
+  });
+  return { win: window.scrollY, list };
+}
+function restoreScroll(app, snap) {
+  if (window.scrollY !== snap.win) window.scrollTo(0, snap.win);
+  if (!snap.list.length) return;
+  const counts = {};
+  const want = new Map(snap.list.map(x => [x.k + '#' + x.n, x]));
+  app.querySelectorAll('*').forEach(el => {
+    const k = scrollKeyOf(el); const n = counts[k] = (counts[k] ?? -1) + 1;
+    const w = want.get(k + '#' + n);
+    if (w) { el.scrollTop = w.top; el.scrollLeft = w.left; }
+  });
+}
+let lastScreen = null;
+/** ¿Se está viendo la pantalla de gastos (pestaña o sección de Ajustes)? */
+function onExpenses() { return state.view === 'settings' && state.setSec === 'gastos'; }
+function render() {
+  const app = $app();
+  // Misma pantalla (aunque se abra o cierre una ventana encima): se conserva el scroll.
+  const screen = [state.business && state.business.id, state.view, state.setSec, state.draft && state.draft.screen].join('|');
+  const same = screen === lastScreen;
+  const snap = same ? captureScroll(app) : null;
+  lastScreen = screen;
+  renderInner(app);
+  if (snap) restoreScroll(app, snap);
+  else window.scrollTo(0, 0);   // pantalla nueva: arriba
+}
+function renderInner(app) {
+  if (state.fatal) { app.innerHTML = `<div class="fatal"><h1>No se puede iniciar</h1><p>${esc(state.fatal)}</p></div>`; return; }
+  if (!state.business) { app.innerHTML = renderChooser(); return; }
+  if (state.codeForm) { app.innerHTML = renderCodeScreen(); return; }
+  if (!state.ready) { app.innerHTML = '<div class="loading">Cargando…</div>'; return; }
+  app.innerHTML = `
+    ${window.__CAJA_PREVIEW ? `<div class="preview-bar">Vista previa · ${db.memoryMode ? '<strong>no se guarda: se pierde al recargar</strong>' : 'datos solo en este navegador'}</div>` : ''}
+    ${state.kitchenOnly ? '' : renderHeader()}
+    <main>${state.view === 'kitchen' ? renderKitchen() : state.view === 'settings' ? renderSettings() : state.view === 'history' ? renderHistory() : state.view === 'stats' ? renderStats() : renderSell()}</main>
+    <div id="tip" class="tip" role="tooltip"></div>
+    ${state.lastSale ? renderSuccess(state.lastSale) : ''}
+    ${state.openSaleId ? renderSaleDetail() : ''}
+    ${state.partnerDetail ? renderPartnerDetail() : ''}
+    ${state.expenseEdit ? renderExpenseEdit() : ''}
+    ${state.excelPreview ? renderExcelPreview() : ''}
+    ${state.compEdit ? renderCompEdit() : ''}
+    ${state.linePrice ? renderLinePrice() : ''}
+    ${state.modal ? renderModal(state.modal) : ''}
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
+}
+
+function renderHeader() {
+  const online = navigator.onLine;
+  return `
+  <header class="topbar">
+    <button class="brand" data-action="switch-biz" title="Cambiar de negocio">${esc(state.business.name)} <span class="switch">⇄</span></button>
+    <div class="chips">
+      <span id="netChip" class="chip ${online ? (state.syncPending ? 'warn' : 'ok') : 'off'}">${netChipText()}</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab ${state.view === 'sell' ? 'active' : ''}" data-action="view" data-view="sell">Vender</button>
+      <button class="tab ${state.view === 'history' ? 'active' : ''}" data-action="view" data-view="history">Historial</button>
+      <button class="tab ${state.view === 'stats' ? 'active' : ''}" data-action="view" data-view="stats">Datos</button>
+      ${state.kitchen.enabled ? `<button class="tab ${state.view === 'kitchen' ? 'active' : ''}" data-action="view" data-view="kitchen">Cocina</button>` : ''}
+      <button class="tab ${state.view === 'settings' ? 'active' : ''}" data-action="view" data-view="settings">Ajustes</button>
+    </nav>
+  </header>`;
+}
+
+function renderSell() {
+  if (state.dayForm && state.dayForm.mode === 'close') return renderCloseDay();
+  if (state.dayForm && state.dayForm.mode === 'closed') return renderClosedResult();
+  if (!currentDay()) return renderOpenDay();
+  const o = order();
+  if (state.draft.screen === 'checkout') {
+    if (!o.canCharge && !paidParts()) { state.draft.screen = 'order'; saveDraft(); }
+    else { syncSplitWithTotal(o.totalCents); syncCashWithTotal(payTotal()); return renderCheckout(o); }
+  }
+  const qtyById = new Map(state.draft.lines.map(l => [l.productId, l.qty]));
+  const visible = state.products.filter(p => p.visible);
+  const buttons = visible.map(p => {
+    const pending = p.priceCents === null;
+    const q = qtyById.get(p.id);
+    return `<button class="prod ${pending ? 'pending' : ''}" data-action="add" data-id="${p.id}" ${pending ? 'aria-disabled="true"' : ''}>
+      ${q ? `<span class="badge">${q}</span>` : ''}
+      <span class="pname">${esc(p.name)}</span>
+      <span class="pprice">${pending ? 'Precio pendiente' : formatEuros(p.priceCents)}</span>
+    </button>`;
+  }).join('');
+  return `
+  ${renderDayBar()}
+  <div class="sell ${state.sheetOpen ? 'sheet-open' : ''}">
+    <section class="grid" aria-label="Productos">${buttons || '<p class="empty">No hay productos visibles. Añádelos en Ajustes.</p>'}</section>
+    <aside class="order" aria-label="Pedido actual">
+      <div class="order-head">
+        <h2>Pedido</h2>
+        <button class="link close-sheet" data-action="sheet" data-open="0">Cerrar ✕</button>
+      </div>
+      ${renderOrderLines(o)}
+      <div class="order-foot">
+        ${o.discountCents ? `<div class="disc-row"><span>Descuentos aplicados</span><span>− ${formatEuros(o.discountCents)}</span></div>` : ''}
+        <div class="total-row"><span>Total</span><strong id="orderTotal">${formatEuros(o.totalCents)}</strong></div>
+        ${o.problems.length ? `<p class="warn-text">${esc(o.problems[0])}</p>` : ''}
+        <div class="foot-btns">
+          <button class="btn ghost" data-action="cancel-order" ${o.lines.length ? '' : 'disabled'}>Cancelar pedido</button>
+          <button class="btn primary big" data-action="checkout" ${o.canCharge ? '' : 'disabled'}>Cobrar</button>
+        </div>
+      </div>
+    </aside>
+    ${o.lines.length ? `
+    <div class="mini-order" aria-label="Pedido actual">
+      ${o.lines.map(l => `
+      <div class="mini-line">
+        <span class="ml-name"><b>${l.qty}×</b> ${esc(l.name)}${l.special ? ' <small class="special">especial</small>' : ''}</span>
+        <span class="ml-total">${l.lineTotalCents === null ? '—' : formatEuros(l.lineTotalCents)}</span>
+        <button class="mbtn" data-action="dec" data-id="${l.productId}" aria-label="Quitar una unidad de ${esc(l.name)}">−</button>
+        <button class="mbtn" data-action="inc" data-id="${l.productId}" aria-label="Añadir una unidad de ${esc(l.name)}">+</button>
+        <button class="mbtn rmv" data-action="remove" data-id="${l.productId}" aria-label="Quitar ${esc(l.name)} del pedido">✕</button>
+      </div>`).join('')}
+      ${o.problems.length ? `<p class="warn-text small-np">${esc(o.problems[0])}</p>` : ''}
+    </div>
+    ${o.lines.length > 2 ? `<div class="mini-more">+${o.lines.length - 2} producto${o.lines.length - 2 === 1 ? '' : 's'} más · desliza la lista ↕</div>` : ''}` : ''}
+    <div class="bottombar">
+      <button class="btn ghost bb-clear" data-action="cancel-order" ${o.lines.length ? '' : 'disabled'} aria-label="Vaciar el pedido">Vaciar</button>
+      <button class="bb-summary" data-action="sheet" data-open="1" ${o.lines.length ? '' : 'disabled'}>
+        <span>${o.lines.length ? `${o.units} ud.${o.discountCents ? ' · con descuento' : ''}` : 'Pedido vacío'}</span>
+        <strong>${formatEuros(o.totalCents)}</strong>
+      </button>
+      <button class="btn primary" data-action="checkout" ${o.canCharge ? '' : 'disabled'}>Cobrar</button>
+    </div>
+  </div>`;
+}
+
+function renderOrderLines(o) {
+  if (!o.lines.length) return '<p class="empty">Toca un producto para añadirlo.</p>';
+  return `<ul class="lines">${o.lines.map(l => `
+    <li class="line">
+      <div class="l-info">
+        <span class="l-name">${esc(l.name)}</span>
+        <span class="l-unit">${l.unitPriceCents === null ? 'Precio pendiente' : l.special ? `<span class="special">${formatEuros(l.unitPriceCents)} / ud. · precio especial</span>${l.listPriceCents !== null && l.listPriceCents !== l.unitPriceCents ? ` <s>${formatEuros(l.listPriceCents)}</s>` : ''}` : formatEuros(l.unitPriceCents) + ' / ud.'}</span>
+        <button class="link price-btn" data-action="line-price" data-id="${l.productId}">💲 ${l.special ? 'Cambiar precio' : 'Precio especial'}</button>
+      </div>
+      <div class="qty">
+        <button class="qbtn" data-action="dec" data-id="${l.productId}" aria-label="Quitar una unidad">−</button>
+        <span class="qnum">${l.qty}</span>
+        <button class="qbtn" data-action="inc" data-id="${l.productId}" aria-label="Añadir una unidad">+</button>
+      </div>
+      <span class="l-total">${l.lineTotalCents === null ? '—' : formatEuros(l.lineTotalCents)}</span>
+      <button class="rm" data-action="remove" data-id="${l.productId}" aria-label="Quitar ${esc(l.name)}">✕</button>
+    </li>`).join('')}</ul>`;
+}
+
+function renderCheckout(o) {
+  const d = state.draft;
+  return `
+  <div class="checkout">
+    <div class="co-top">
+      <button class="btn ghost" data-action="back">← Volver al pedido</button>
+      <h2>Cobro</h2>
+    </div>
+    ${d.notice ? `<p class="notice">${esc(d.notice)}</p>` : ''}
+    <div class="co-body">
+      <section class="co-summary">
+        <ul class="sum-lines">${o.lines.map(l => `<li><span>${l.qty} × ${esc(l.name)}${l.special ? ` <small class="special">a ${formatEuros(l.unitPriceCents)}</small>` : ''}</span><span>${formatEuros(l.lineTotalCents)}</span></li>`).join('')}</ul>
+        ${o.discountCents ? `<p class="disc-note">Incluye descuentos por ${formatEuros(o.discountCents)}</p>` : ''}
+        <div class="sum-total"><span>Total</span><strong>${formatEuros(o.totalCents)}</strong></div>
+      </section>
+      <section class="co-pay">
+        ${d.split ? renderSplit(o) : `
+        <p class="hint">Elegir un método <strong>no</strong> cobra la venta. Puedes cambiarlo hasta pulsar «Confirmar cobro».</p>
+        ${renderTicketToggle(o)}
+        <button class="btn full split-btn" data-action="split-start">➗ Dividir la cuenta (pagar por separado)</button>
+        ${methodButtons()}
+        ${d.method === 'card' ? renderCard(o) : d.method === 'cash' ? renderCash(o) : '<p class="empty">Elige «Tarjeta» o «Efectivo».</p>'}`}
+      </section>
+    </div>
+  </div>`;
+}
+
+function renderCard(o, opt = {}) {
+  return `
+  <div class="pay-panel">
+    <p class="big-amount">Cobra en el datáfono<br><strong>${formatEuros(o.totalCents)}</strong></p>
+    <p class="hint">Esta app no procesa tarjetas. Confirma solo cuando el datáfono haya <strong>aceptado</strong> el pago.
+      Si falla, ${opt.part ? 'elige «Efectivo» para esta parte' : 'vuelve al pedido o elige «Efectivo»'}: no se registrará nada.</p>
+    <div class="co-confirm">
+      <button id="confirmBtn" class="btn primary big full" data-action="${opt.action || 'confirm'}">${opt.label || 'Confirmar cobro'} · ${formatEuros(o.totalCents)}</button>
+    </div>
+  </div>`;
+}
+
+const BILLS = [500, 1000, 2000, 5000, 10000];
+function renderCash(o, opt = {}) {
+  const c = state.draft.cash;
+  const target = c.tipMode === 'partial' ? (c.target || 'given') : 'given';
+  const bills = BILLS.filter(v => v >= o.totalCents).slice(0, 3);
+  const box = (key, label, text) => `
+    <button class="amount-box ${target === key ? 'active' : ''}" data-action="cash-target" data-t="${key}" aria-label="${label}">
+      <span class="ab-label">${label}${target === key && c.tipMode === 'partial' ? ' · escribiendo' : ''}</span>
+      <span class="ab-value"><span id="${key}Val">${esc(text)}</span>${text ? ' €' : `<span class="ph">${key === 'given' ? `Exacto (${formatEuros(o.totalCents)})` : '0,00 €'}</span>`}</span>
+    </button>`;
+  return `
+  <div class="pay-panel">
+    <div class="amount-boxes ${c.tipMode === 'partial' ? 'two' : ''}">
+      ${box('given', 'Efectivo entregado', c.givenText)}
+      ${c.tipMode === 'partial' ? box('tip', 'Propina', c.tipText) : ''}
+    </div>
+    <div class="quick">
+      <button class="btn small" data-action="quick" data-v="${o.totalCents}">Exacto</button>
+      ${bills.map(v => `<button class="btn small bill" data-action="quick" data-v="${v}">${v / 100} €</button>`).join('')}
+    </div>
+    <div class="keypad" aria-label="Teclado numérico">
+      ${['1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '0'].map(k => `<button class="key" data-action="key" data-k="${k}">${k}</button>`).join('')}
+      <button class="key fn" data-action="key" data-k="back" aria-label="Borrar último">⌫</button>
+      <button class="key fn wide" data-action="key" data-k="clear">Borrar importe</button>
+    </div>
+    <div class="tipmodes" role="radiogroup" aria-label="Propina">
+      <span class="tip-title">Cambio</span>
+      <button class="tipm ${c.tipMode === 'none' ? 'sel' : ''}" data-action="tipmode" data-t="none">Devolver todo</button>
+      <button class="tipm ${c.tipMode === 'all' ? 'sel' : ''}" data-action="tipmode" data-t="all">Todo propina</button>
+      <button class="tipm ${c.tipMode === 'partial' ? 'sel' : ''}" data-action="tipmode" data-t="partial">Propina parcial</button>
+    </div>
+    <div id="cashSummary">${renderCashSummary(o.totalCents)}</div>
+    <div class="co-confirm">
+      <div id="stickyChange" class="sticky-change">${stickyChangeText(o.totalCents)}</div>
+      <button id="confirmBtn" class="btn primary big full" data-action="${opt.action || 'confirm'}" ${cashCalc(o.totalCents).valid ? '' : 'disabled'}>${opt.label || 'Confirmar cobro'}</button>
+    </div>
+  </div>`;
+}
+
+/** Aplica una tecla al texto del importe ("12,5" + "0" -> "12,50"). */
+export function applyKey(text, k) {
+  let t = text || '';
+  if (k === 'back') return t.slice(0, -1);
+  if (k === 'clear') return '';
+  if (k === ',') return t.includes(',') ? t : (t || '0') + ',';
+  if (!/^\d$/.test(k)) return t;
+  if (t.includes(',') && t.split(',')[1].length >= 2) return t;   // máximo 2 decimales
+  if (t === '0') t = '';
+  if (t.replace(',', '').length >= 6) return t;                   // máximo 9999,99
+  return t + k;
+}
+
+function cashKey(k) {
+  if (state.linePrice) { state.linePrice.text = applyKey(state.linePrice.text, k); render(); return; }
+  if (state.expenseEdit) {
+    state.expenseEdit.text = applyKey(state.expenseEdit.text, k);
+    render();
+    return;
+  }
+  if (onExpenses()) {
+    if (!state.expenseForm) state.expenseForm = newExpenseForm();
+    state.expenseForm.text = applyKey(state.expenseForm.text, k);
+    render();
+    return;
+  }
+  if (state.dayForm && (state.dayForm.mode === 'open' || state.dayForm.mode === 'close')) {
+    state.dayForm.text = applyKey(state.dayForm.text, k);
+    render();
+    return;
+  }
+  const c = state.draft.cash;
+  const field = c.tipMode === 'partial' && c.target === 'tip' ? 'tipText' : 'givenText';
+  c[field] = applyKey(c[field], k);
+  c.forTotal = payTotal();
+  state.draft.notice = null;
+  saveDraft();
+  render();
+}
+
+function renderCashSummary(totalCents) {
+  const r = cashCalc(totalCents);
+  return `
+  <dl class="cash-sum">
+    <div><dt>Total del pedido</dt><dd>${formatEuros(totalCents)}</dd></div>
+    <div><dt>Efectivo entregado</dt><dd>${r.exact ? `${formatEuros(r.givenCents)} <small>(exacto)</small>` : formatEuros(r.givenCents)}</dd></div>
+    <div><dt>Propina</dt><dd>${formatEuros(r.tipCents)}</dd></div>
+    <div class="change"><dt>A devolver</dt><dd>${r.changeCents === null ? '—' : formatEuros(r.changeCents)}</dd></div>
+  </dl>
+  ${r.error ? `<p class="warn-text">${esc(r.error)}</p>` : ''}`;
+}
+
+function stickyChangeText(totalCents) {
+  const r = cashCalc(totalCents);
+  if (r.valid && r.exact) return 'Exacto · <strong>no hay cambio</strong>';
+  return r.valid ? `A devolver <strong>${formatEuros(r.changeCents)}</strong>${r.tipCents ? ` · propina ${formatEuros(r.tipCents)}` : ''}` : esc(r.error || '');
+}
+
+function updateCashUI() {
+  const t = payTotal();
+  const sc = document.getElementById('stickyChange');
+  if (sc) sc.innerHTML = stickyChangeText(t);
+  const box = document.getElementById('cashSummary');
+  if (box) box.innerHTML = renderCashSummary(t);
+  const btn = document.getElementById('confirmBtn');
+  if (btn && !state.saving) btn.disabled = !cashCalc(t).valid;
+}
+
+function renderSuccess(s) {
+  return `
+  <div class="overlay" data-action="dismiss-success">
+    <div class="success" role="dialog" aria-label="Venta guardada">
+      <div class="ok-icon">✓</div>
+      <h2>Venta guardada</h2>
+      ${s.orderNo ? `<p class="order-no">Pedido<strong>${s.orderNo}</strong></p>` : ''}
+      <p>${s.method === 'split' ? `Cuenta dividida en ${s.payments.length}` : s.method === 'card' ? 'Tarjeta' : 'Efectivo'} · ${formatEuros(s.totalCents)}</p>
+      ${s.method === 'split' ? `<ul class="pay-list">${s.payments.map((p, i) => `<li>Parte ${i + 1}: ${p.method === 'card' ? '💳 Tarjeta' : '💶 Efectivo'} ${formatEuros(p.amountCents)}${p.method === 'cash' ? ` · cambio ${formatEuros(p.changeCents)}` : ''}${p.tipCents ? ` · propina ${formatEuros(p.tipCents)}` : ''}</li>`).join('')}</ul>` : ''}
+      ${s.method === 'cash' ? (s.changeCents === 0 && !s.tipCents ? `
+        <p class="change-big">Pagado exacto<br><strong>Sin cambio</strong></p>` : `
+        <p class="change-big">Devolver<br><strong>${formatEuros(s.changeCents)}</strong></p>
+        <p>Entregado ${formatEuros(s.cashGivenCents)} · Propina ${formatEuros(s.tipCents)}</p>`) : ''}
+      ${renderPrintStatus(s)}
+      <button class="btn primary big full" data-action="dismiss-success">Nuevo pedido</button>
+    </div>
+  </div>`;
+}
+
+const SETTINGS_SECTIONS = [
+  ['carta', '🍽 Carta'], ['gastos', '💸 Gastos'], ['socios', '👥 Socios'], ['tickets', '🖨 Tickets y cocina'], ['feria', '📊 Excel y feria'], ['datos', 'ℹ️ Datos'],
+];
+function renderSettings() {
+  const sec = SETTINGS_SECTIONS.some(([k]) => k === state.setSec) ? state.setSec : 'carta';
+  // (solo para las pruebas automáticas: ?all-sections muestra todas las secciones a la vez)
+  const all = /all-sections/.test(location.search);
+  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderDataCard()
+    : sec === 'gastos' ? renderExpenses()
+    : sec === 'socios' ? renderPartnersCard()
+    : sec === 'tickets' ? renderPrintCard() + renderKitchenCard()
+    : sec === 'feria' ? renderExcelCard() + renderEditionCard()
+    : sec === 'datos' ? renderDataCard()
+    : renderCartaCard();
+  return `
+  <div class="settings">
+    <nav class="set-nav" aria-label="Secciones de ajustes">
+      ${SETTINGS_SECTIONS.map(([k, label]) => `<button class="set-tab ${k === sec ? 'sel' : ''}" data-action="set-sec" data-sec="${k}">${label}</button>`).join('')}
+    </nav>
+    ${body}
+  </div>`;
+}
+function renderCartaCard() {
+  const flags = state.printing.enabled || state.kitchen.enabled;
+  const rows = state.products.map((p, i) => `
+    <div class="prod-row" data-id="${p.id}">
+      <div class="pr-top">
+        <div class="move">
+          <button class="qbtn" data-action="move" data-id="${p.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Subir">▲</button>
+          <button class="qbtn" data-action="move" data-id="${p.id}" data-dir="1" ${i === state.products.length - 1 ? 'disabled' : ''} aria-label="Bajar">▼</button>
+        </div>
+        <input class="pr-name" type="text" value="${esc(p.name)}" data-field="name" data-id="${p.id}" aria-label="Nombre del producto">
+        <button class="rm" data-action="delete-product" data-id="${p.id}" aria-label="Eliminar ${esc(p.name)}">🗑</button>
+      </div>
+      <div class="pr-mid">
+        <label class="f-money"><span>Precio</span><input type="text" inputmode="decimal" placeholder="Pendiente" value="${centsToInput(p.priceCents)}" data-field="priceCents" data-id="${p.id}"></label>
+        <label class="f-money"><span>Coste / ud.</span><input type="text" inputmode="decimal" placeholder="Falta" value="${centsToInput(p.costCents)}" data-field="costCents" data-id="${p.id}"></label>
+        <div class="pr-flags">
+          <label class="flag"><input type="checkbox" ${p.visible ? 'checked' : ''} data-field="visible" data-id="${p.id}"><span>Visible</span></label>
+          ${flags ? `<label class="flag f-food"><input type="checkbox" ${p.food ? 'checked' : ''} data-field="food" data-id="${p.id}"><span>🍔 Comida</span></label>` : ''}
+        </div>
+      </div>
+      <div class="row-status"><span id="status-${p.id}">${productStatus(p)}</span>
+        <button class="link comp-btn" data-action="comp-edit" data-id="${p.id}">🧩 ${p.components && p.components.length ? 'Combo: ' + esc(compSummary(p)) : 'Es un combo…'}</button></div>
+    </div>`).join('');
+  const pendingPrices = state.products.filter(p => p.priceCents === null).length;
+  const missingCost = state.products.filter(p => p.costCents === null).length;
+  return `
+    <section class="card">
+      <h2>Carta, precios y costes</h2>
+      ${window.__CAJA_PREVIEW ? '<p class="warn-box">Vista previa: los precios son <strong>inventados, de prueba</strong>. En la versión real empiezan pendientes.</p>' : ''}
+      <p class="hint">Importes con coma: <strong>3,50</strong>. Sin precio, el producto sale en gris y no se puede vender. Cambiar un precio no toca las ventas ya hechas.</p>
+      <p class="carta-sum">
+        <span class="${pendingPrices ? 'tag warn' : 'tag ok'}">${pendingPrices ? `${pendingPrices} sin precio` : '✓ Todos con precio'}</span>
+        <span class="tag">${missingCost ? `${missingCost} sin coste` : '✓ Todos con coste'}</span>
+        <span class="tag">${state.products.length} productos</span>
+      </p>
+      <div class="prod-list">${rows}</div>
+      <button class="btn full" data-action="add-product">+ Añadir producto</button>
+    </section>`;
+}
+function renderExcelCard() {
+  return `
+    <section class="card">
+      <h2>Descargar Excel</h2>
+      <p class="hint">Un archivo .xlsx con todo: resumen, ventas (con las anuladas marcadas), productos, día y hora, caja diaria, gastos, reparto y la carta. Primero verás una vista previa.</p>
+      <button id="excelBtn" class="btn primary big full" data-action="export-excel" ${state.exporting ? 'disabled' : ''}>${state.exporting ? 'Preparando Excel…' : '👁 Ver Excel'}</button>
+    </section>`;
+}
+function renderDataCard() {
+  const est = state.estimate;
+  return `
+    <section class="card">
+      <h2>Datos y almacenamiento</h2>
+      <ul class="facts">
+        <li>Ventas guardadas: <strong>${state.salesCount}</strong></li>
+        <li>Protección contra borrado automático: <strong>${state.persisted ? 'sí' : 'no (habitual en iPhone/iPad)'}</strong></li>
+        ${est ? `<li>Espacio usado: <strong>${(est.usage / 1024).toFixed(0)} KB</strong></li>` : ''}
+        <li>Versión: <strong>${APP_VERSION}</strong></li>
+      </ul>
+      ${db.getRemote() ? `<p class="hint">Los datos están <strong>en la nube</strong> (Firebase) y se ven en todos los aparatos que tengan el código de este negocio.
+        Si no hay cobertura, se guardan en este aparato y se suben solos al volver la conexión. Estado: <strong>${netChipText()}</strong>.</p>
+        <button class="btn danger full" data-action="biz-logout">Cerrar sesión de este negocio en este aparato</button>`
+      : '<p class="hint">Ahora los datos se guardan solo en este aparato. Descarga el Excel de vez en cuando como copia.</p>'}
+    </section>`;
+}
+function productStatus(p) {
+  const bits = [];
+  if (p.priceCents === null) bits.push('<span class="tag warn">Precio pendiente</span>');
+  if (p.costCents === null) bits.push('<span class="tag">Falta coste</span>');
+  if (!p.visible) bits.push('<span class="tag">Oculto</span>');
+  return bits.join(' ');
+}
+function renderSettingsStatus(id) {
+  const p = state.products.find(x => x.id === id);
+  const el = document.getElementById('status-' + id);
+  if (p && el) el.innerHTML = productStatus(p);
+}
+
+// ---------- Jornadas: apertura y cierre de caja ----------
+function currentDay() { return state.days.find(d => !d.closedAt) || null; }
+function saveDays() { return db.kvSet('days', state.days); }
+
+function renderKeypad() {
+  return `
+    <div class="keypad" aria-label="Teclado numérico">
+      ${['1', '2', '3', '4', '5', '6', '7', '8', '9', ',', '0'].map(k => `<button class="key" data-action="key" data-k="${k}">${k}</button>`).join('')}
+      <button class="key fn" data-action="key" data-k="back" aria-label="Borrar último">⌫</button>
+      <button class="key fn wide" data-action="key" data-k="clear">Borrar importe</button>
+    </div>`;
+}
+
+function renderDayBar() {
+  const d = currentDay();
+  return `
+  <div class="daybar">
+    <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} · caja inicial <strong>${formatEuros(d.openingCents)}</strong></span>
+    <button class="btn small dark" data-action="day-close-start">Finalizar día</button>
+  </div>`;
+}
+
+function renderOpenDay() {
+  if (!state.dayForm || state.dayForm.mode !== 'open') state.dayForm = { mode: 'open', text: '' };
+  const f = state.dayForm;
+  const last = state.days.filter(d => d.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0];
+  return `
+  <div class="dayscreen">
+    <div class="card">
+      <h2>Empezar día nuevo</h2>
+      <p class="big-q">¿Cuánto dinero hay en la caja?</p>
+      <p class="hint">Cuenta el dinero que hay ahora en la caja antes de vender. No es de nadie ni cuenta como ingreso: al hacer caja al final del día se descuenta.
+        ${last ? `<br>Al cerrar la última jornada se contaron <strong>${formatEuros(last.countedCents)}</strong>.` : ''}</p>
+      <div class="amount-box active"><span class="ab-label">Dinero en caja al empezar</span>
+        <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      ${renderKeypad()}
+      <button id="dayConfirm" class="btn primary big full" data-action="day-open" ${parseEuros(f.text) === null ? 'disabled' : ''}>Empezar día${parseEuros(f.text) !== null ? ' con ' + formatEuros(parseEuros(f.text)) : ''}</button>
+    </div>
+  </div>`;
+}
+
+async function openDay() {
+  const f = state.dayForm;
+  const cents = f ? parseEuros(f.text) : null;
+  if (cents === null) { toast('Indica cuánto dinero hay en la caja (puede ser 0).', 'error'); return; }
+  if (currentDay()) { state.dayForm = null; render(); return; }       // ya abierta: no duplicar
+  if (f.saving) return;
+  f.saving = true;
+  const day = { id: 'd-' + uuid(), openedAt: new Date().toISOString(), openingCents: cents, closedAt: null };
+  state.days.push(day);
+  try { await saveDays(); state.dayForm = null; toast(`Día empezado con ${formatEuros(cents)} en caja.`); }
+  catch (err) { state.days = state.days.filter(d => d !== day); f.saving = false; showError('No se ha podido empezar el día: ' + err.message); }
+  render();
+}
+
+/** Resumen de una jornada a partir de sus ventas válidas. */
+export function daySummary(day, sales, expenses = []) {
+  const own = sales.filter(s => s.dayId === day.id);
+  const valid = own.filter(s => s.status !== 'void');
+  const pays = valid.flatMap(s => paymentsOf(s));
+  const cash = pays.filter(p => p.method === 'cash');
+  const card = pays.filter(p => p.method === 'card');
+  const cashInCents = cash.reduce((a, p) => a + (p.cashGivenCents - p.changeCents), 0);   // lo que se queda en caja
+  const sum = (list, f) => list.reduce((a, s) => a + f(s), 0);
+  const cashOutCents = expenses.filter(e => e.partnerId === CAJA && e.dayId === day.id && e.status !== 'void').reduce((a, e) => a + e.amountCents, 0);
+  return {
+    salesCount: valid.length, voidCount: own.length - valid.length,
+    productsCents: sum(valid, s => s.totalCents),
+    cashSalesCents: sum(cash, p => p.amountCents), cashTipsCents: sum(cash, p => p.tipCents || 0), cashCount: cash.length,
+    cardSalesCents: sum(card, p => p.amountCents), cardCount: card.length,
+    cashInCents,
+    cashOutCents,
+    expectedCashCents: day.openingCents + cashInCents - cashOutCents,
+  };
+}
+
+async function startCloseDay() {
+  const d = currentDay(); if (!d) return;
+  if (state.draft.lines.length) {
+    state.modal = { title: 'Hay un pedido abierto', html: '<p>Cobra o cancela el pedido en curso antes de finalizar el día.</p>', confirmLabel: 'Entendido', noCancel: true, onConfirm: () => { state.modal = null; render(); } };
+    render(); return;
+  }
+  try {
+    const sales = await db.getAllSales();
+    state.dayForm = { mode: 'close', text: '', note: '', summary: daySummary(d, sales, state.expenses), saving: false };
+  } catch (err) { showError('No se han podido leer las ventas: ' + err.message); return; }
+  render();
+}
+
+function diffText(diff) {
+  if (diff === 0) return '<span class="ok-text">✓ La caja cuadra</span>';
+  return diff > 0 ? `<span class="warn-text">Sobran ${formatEuros(diff)}</span>` : `<span class="warn-text">Faltan ${formatEuros(-diff)}</span>`;
+}
+
+function renderCloseDay() {
+  const d = currentDay(); const f = state.dayForm; const sm = f.summary;
+  const counted = parseEuros(f.text);
+  return `
+  <div class="dayscreen">
+    <div class="card">
+      <div class="detail-head"><h2>Finalizar día · hacer caja</h2><button class="btn ghost" data-action="day-close-cancel">← Volver</button></div>
+      <p class="muted">Jornada abierta ${esc(fullLabel(d.openedAt))}</p>
+      <dl class="cash-sum">
+        <div><dt>Caja al empezar</dt><dd>${formatEuros(d.openingCents)}</dd></div>
+        <div><dt>Ventas en efectivo (${sm.cashCount})</dt><dd>${formatEuros(sm.cashSalesCents)}</dd></div>
+        <div><dt>Propinas en efectivo</dt><dd>${formatEuros(sm.cashTipsCents)}</dd></div>
+        ${sm.cashOutCents ? `<div><dt>Gastos pagados con la caja</dt><dd>− ${formatEuros(sm.cashOutCents)}</dd></div>` : ''}
+        <div class="change"><dt>Debería haber en caja</dt><dd id="expectedCash">${formatEuros(sm.expectedCashCents)}</dd></div>
+      </dl>
+      <p class="hint">Tarjeta: ${sm.cardCount} ventas · <strong>${formatEuros(sm.cardSalesCents)}</strong>. Compáralo con el cierre del datáfono (no está en la caja).
+        ${sm.voidCount ? `<br>${sm.voidCount} venta(s) anulada(s) no cuentan.` : ''}</p>
+      <div class="amount-box active"><span class="ab-label">Dinero contado en la caja</span>
+        <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      <p class="diff-line" id="dayDiff">${counted === null ? 'Cuenta el dinero y escríbelo.' : diffText(counted - sm.expectedCashCents)}</p>
+      ${renderKeypad()}
+      <label class="field"><span>Nota (opcional)</span><input id="dayNote" type="text" value="${esc(f.note || '')}" placeholder="Ej.: faltan 2 € de un cambio mal dado"></label>
+      <button id="dayConfirm" class="btn primary big full" data-action="day-close-confirm" ${counted === null || f.saving ? 'disabled' : ''}>Cerrar día</button>
+    </div>
+  </div>`;
+}
+
+async function confirmCloseDay() {
+  const f = state.dayForm; const d = currentDay();
+  if (!f || !d || f.saving) return;                 // evita doble pulsación
+  const counted = parseEuros(f.text);
+  if (counted === null) { toast('Escribe el dinero contado.', 'error'); return; }
+  f.saving = true;
+  const btn = document.getElementById('dayConfirm'); if (btn) { btn.disabled = true; btn.textContent = 'Cerrando…'; }
+  try {
+    const sales = await db.getAllSales();          // recalcula con los datos más recientes
+    const sm = daySummary(d, sales, state.expenses);
+    Object.assign(d, { closedAt: new Date().toISOString(), countedCents: counted, expectedCents: sm.expectedCashCents,
+      diffCents: counted - sm.expectedCashCents, note: (f.note || '').trim(), summary: sm });
+    await saveDays();
+    state.dayForm = { mode: 'closed', day: d };
+  } catch (err) {
+    Object.assign(d, { closedAt: null });
+    f.saving = false;
+    showError('No se ha podido cerrar el día: ' + err.message);
+  }
+  render();
+}
+
+function renderClosedResult() {
+  const d = state.dayForm.day;
+  return `
+  <div class="dayscreen">
+    <div class="card center">
+      <div class="ok-icon">✓</div>
+      <h2>Día cerrado</h2>
+      <p class="diff-big">${diffText(d.diffCents)}</p>
+      <dl class="cash-sum">
+        <div><dt>Debería haber</dt><dd>${formatEuros(d.expectedCents)}</dd></div>
+        <div><dt>Contado</dt><dd>${formatEuros(d.countedCents)}</dd></div>
+        <div><dt>Ventas válidas</dt><dd>${d.summary.salesCount} · ${formatEuros(d.summary.productsCents)}</dd></div>
+        <div><dt>Tarjeta (comparar con datáfono)</dt><dd>${formatEuros(d.summary.cardSalesCents)}</dd></div>
+      </dl>
+      ${d.note ? `<p class="muted">Nota: ${esc(d.note)}</p>` : ''}
+      <button class="btn primary big full" data-action="day-closed-ok">Aceptar</button>
+    </div>
+  </div>`;
+}
+
+function renderDaysHistory() {
+  const closed = state.days.filter(d => d.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt));
+  const open = currentDay();
+  if (!closed.length && !open) return '';
+  return `
+  <section class="day">
+    <h3 class="day-head">Cierres de caja</h3>
+    <ul class="sales">
+      ${open ? `<li class="close-row open"><span><strong>Jornada abierta</strong> desde ${esc(fullLabel(open.openedAt))}</span><span>Caja inicial ${formatEuros(open.openingCents)}</span></li>` : ''}
+      ${closed.map(d => `
+      <li class="close-row">
+        <span><strong>${esc(dayLabel(dayKey(d.openedAt)))}</strong> · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</span>
+        <span>Inicial ${formatEuros(d.openingCents)} · esperado ${formatEuros(d.expectedCents)} · contado ${formatEuros(d.countedCents)}</span>
+        <span>${diffText(d.diffCents)}${d.note ? ` · ${esc(d.note)}` : ''}</span>
+      </li>`).join('')}
+    </ul>
+    <p class="hint">Cada cierre guarda las cifras del momento en que se hizo. Si después se anula una venta de esa jornada, el cierre no cambia.</p>
+  </section>`;
+}
+
+// ---------- Gastos de los socios ----------
+function newExpenseForm() {
+  const me = state.partners.some(p => p.id === state.me) ? state.me : null;
+  return { partnerId: me, text: '', concept: '', saving: false };
+}
+function expenseFormValid() {
+  const f = state.expenseForm;
+  if (!f) return false;
+  const c = parseEuros(f.text);
+  return !!f.partnerId && (f.partnerId === CAJA || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
+}
+async function saveExpense() {
+  const f = state.expenseForm;
+  if (!f || f.saving) return;                          // evita doble pulsación
+  if (!expenseFormValid()) { toast('Indica quién ha pagado, el importe y de qué es el gasto.', 'error'); return; }
+  f.saving = true;
+  const btn = document.getElementById('expSave'); if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+  const partner = f.partnerId === CAJA ? { id: CAJA, name: 'Caja' } : state.partners.find(p => p.id === f.partnerId);
+  const exp = { id: 'g-' + uuid(), partnerId: partner.id, partnerName: partner.name, amountCents: parseEuros(f.text),
+    concept: f.concept.trim(), createdAt: new Date().toISOString(), status: 'valid', voidedAt: null, voidReason: '',
+    dayId: partner.id === CAJA ? (currentDay()?.id || null) : null };
+  state.expenses.push(exp);
+  try {
+    await db.kvSet('expenses', state.expenses);
+    if (partner.id !== CAJA) { state.me = partner.id; db.kvSet('me', state.me).catch(() => {}); }
+    state.expenseForm = { partnerId: partner.id === CAJA ? (state.me || null) : partner.id, text: '', concept: '', saving: false };
+    toast(partner.id === CAJA
+      ? `Gasto de caja guardado: ${formatEuros(exp.amountCents)} · ${exp.concept}${exp.dayId ? ' (se descontará al hacer caja)' : ''}`
+      : `Gasto guardado: ${partner.name} · ${formatEuros(exp.amountCents)} · ${exp.concept}`);
+  } catch (err) {
+    state.expenses = state.expenses.filter(x => x !== exp);
+    f.saving = false;
+    showError('NO se ha guardado el gasto: ' + err.message);
+  }
+  render();
+}
+function askVoidExpense(id) {
+  const e = state.expenses.find(x => x.id === id);
+  if (!e || e.status === 'void') { toast('Este gasto ya está anulado.'); return; }
+  state.modal = {
+    title: '¿Anular este gasto?', danger: true, confirmLabel: 'Sí, anular',
+    html: `<p><strong>${formatEuros(e.amountCents)}</strong> · ${esc(e.concept)} · pagado por ${esc(partnerName(e))}</p>
+      <p class="hint">Se conserva marcado como anulado y deja de contar en el reparto.</p>`,
+    onConfirm: async () => {
+      if (state.voiding) return; state.voiding = true;
+      const cur = state.expenses.find(x => x.id === id);
+      if (cur && cur.status !== 'void') {
+        const prev = { ...cur };
+        Object.assign(cur, { status: 'void', voidedAt: new Date().toISOString() });
+        try { await db.kvSet('expenses', state.expenses); toast('Gasto anulado.'); }
+        catch (err) { Object.assign(cur, prev); showError('No se ha podido anular: ' + err.message); }
+      }
+      state.voiding = false; state.modal = null; render();
+    },
+  };
+  render();
+}
+const partnerName = e => e.partnerId === CAJA ? '💰 Caja' : (state.partners.find(p => p.id === e.partnerId)?.name || `${e.partnerName} (ya no es socio)`);
+
+function renderExpenses() {
+  if (!state.expenseForm) state.expenseForm = newExpenseForm();
+  const f = state.expenseForm;
+  const valid = expenseFormValid();
+  const list = [...state.expenses].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const active = list.filter(e => e.status !== 'void');
+  const totalExp = active.reduce((a, e) => a + e.amountCents, 0);
+  return `
+  <div class="expenses">
+    <section class="card">
+      <h2>Apuntar un gasto</h2>
+      <p class="hint">Si lo ha pagado un socio de su bolsillo, se le devuelve en el reparto. Si se ha pagado con dinero de la caja, no se devuelve a nadie y se descuenta al hacer caja.</p>
+      <p class="sub">¿Quién ha pagado?</p>
+      <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
+        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-who" data-id="${CAJA}">💰 Caja</button></div>
+      ${f.partnerId === CAJA ? `<p class="notice caja-notice">${currentDay() ? 'Pagado con dinero de la caja: se descontará de lo que debería haber al finalizar el día.' : 'No hay ninguna jornada abierta: este gasto resta del beneficio, pero no se descontará de ningún cierre de caja.'}</p>` : ''}
+      <div class="amount-box active"><span class="ab-label">Importe</span>
+        <span class="ab-value"><span id="expVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      ${renderKeypad()}
+      <label class="field"><span>¿De qué es?</span><input id="expConcept" type="text" value="${esc(f.concept)}" placeholder="Ej.: hielo y vasos, alquiler del puesto…" maxlength="120"></label>
+      <button id="expSave" class="btn primary big full" data-action="exp-save" ${valid && !f.saving ? '' : 'disabled'}>Guardar gasto</button>
+    </section>
+    <section class="card">
+      <h2>Gastos apuntados</h2>
+      <p class="sub">Total: <strong>${formatEuros(totalExp)}</strong> · ${[...state.partners, { id: CAJA, name: '💰 Caja' }].map(p => `${esc(p.name)} ${formatEuros(active.filter(e => e.partnerId === p.id).reduce((a, e) => a + e.amountCents, 0))}`).join(' · ')}</p>
+      ${list.length ? `<ul class="sales">${list.map(e => `
+        <li class="exp-row ${e.status === 'void' ? 'is-void' : ''}">
+          <span class="e-main"><strong>${esc(partnerName(e))}</strong> · ${esc(e.concept)}</span>
+          <span class="e-amt">${formatEuros(e.amountCents)}</span>
+          <span class="e-date">${esc(dayLabel(dayKey(e.createdAt)))} · ${timeLabel(e.createdAt)}</span>
+          ${e.status === 'void' ? '<span class="tag void">ANULADO</span>' : `<span class="e-acts"><button class="link e-edit" data-action="exp-edit" data-id="${e.id}">Editar</button><button class="link e-void" data-action="exp-void" data-id="${e.id}">Anular</button></span>`}
+          ${e.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(e.editedAt)))} · ${timeLabel(e.editedAt)}${e.history && e.history.length ? ` · antes: ${esc(e.history[e.history.length - 1].prevLabel)}` : ''}</span>` : ''}
+        </li>`).join('')}</ul>` : '<p class="empty">Todavía no hay gastos.</p>'}
+    </section>
+    ${renderSettlement()}
+  </div>`;
+}
+
+function renderPartnerDetail() {
+  const p = state.partnerDetail === CAJA ? { id: CAJA, name: 'la caja' } : state.partners.find(x => x.id === state.partnerDetail);
+  if (!p) { state.partnerDetail = null; return ''; }
+  const list = state.expenses.filter(e => e.partnerId === p.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const active = list.filter(e => e.status !== 'void');
+  const total = active.reduce((a, e) => a + e.amountCents, 0);
+  return `
+  <div class="overlay">
+    <div class="detail" role="dialog" aria-label="Gastos de ${esc(p.name)}">
+      <div class="detail-head"><h2>Gastos de ${esc(p.name)}</h2><button class="btn ghost" data-action="partner-detail-close">Cerrar ✕</button></div>
+      <p class="sub">${active.length} gasto(s) válidos · total <strong>${formatEuros(total)}</strong> ${p.id === CAJA ? '(no se devuelve a nadie; resta del beneficio)' : '(se le devuelve en el reparto)'}</p>
+      ${list.length ? `<ul class="sales">${list.map(e => `
+        <li class="exp-row ${e.status === 'void' ? 'is-void' : ''}">
+          <span class="e-main">${esc(e.concept)}</span>
+          <span class="e-amt">${formatEuros(e.amountCents)}</span>
+          <span class="e-date">${esc(dayLabel(dayKey(e.createdAt)))} · ${timeLabel(e.createdAt)}</span>
+          ${e.status === 'void' ? '<span class="tag void">ANULADO</span>' : `<span class="e-acts"><button class="link e-edit" data-action="exp-edit" data-id="${e.id}">Editar</button><button class="link e-void" data-action="exp-void" data-id="${e.id}">Anular</button></span>`}
+          ${e.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(e.editedAt)))} · ${timeLabel(e.editedAt)}${e.history && e.history.length ? ` · antes: ${esc(e.history[e.history.length - 1].prevLabel)}` : ''}</span>` : ''}
+        </li>`).join('')}</ul>` : '<p class="empty">Este socio no ha apuntado ningún gasto.</p>'}
+    </div>
+  </div>`;
+}
+
+// ---------- Editar un gasto ----------
+function dayAt(iso) {
+  return state.days.find(d => d.openedAt <= iso && (!d.closedAt || iso <= d.closedAt)) || null;
+}
+function startEditExpense(id) {
+  const e = state.expenses.find(x => x.id === id);
+  if (!e || e.status === 'void') { toast('Este gasto está anulado: no se puede editar.'); return; }
+  state.expenseEdit = { id, partnerId: e.partnerId, text: centsToInput(e.amountCents), concept: e.concept, saving: false };
+  render();
+}
+function editValid() {
+  const f = state.expenseEdit; if (!f) return false;
+  const c = parseEuros(f.text);
+  return (f.partnerId === CAJA || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
+}
+function expenseLabel(partnerId, amountCents, concept) {
+  const who = partnerId === CAJA ? 'Caja' : (state.partners.find(p => p.id === partnerId)?.name || 'socio eliminado');
+  return `${who} · ${formatEuros(amountCents)} · ${concept}`;
+}
+function renderExpenseEdit() {
+  const f = state.expenseEdit;
+  const e = state.expenses.find(x => x.id === f.id);
+  if (!e) { state.expenseEdit = null; return ''; }
+  const changed = f.partnerId !== e.partnerId || parseEuros(f.text) !== e.amountCents || f.concept.trim() !== e.concept;
+  const d = f.partnerId === CAJA ? (e.dayId ? state.days.find(x => x.id === e.dayId) : dayAt(e.createdAt)) : null;
+  return `
+  <div class="overlay edit-layer">
+    <div class="detail" role="dialog" aria-label="Editar gasto">
+      <div class="detail-head"><h2>Editar gasto</h2><button class="btn ghost" data-action="exp-edit-cancel">Cancelar</button></div>
+      <p class="muted">Apuntado ${esc(dayLabel(dayKey(e.createdAt)))} · ${timeLabel(e.createdAt)}. Ahora: ${esc(expenseLabel(e.partnerId, e.amountCents, e.concept))}</p>
+      <p class="sub">¿Quién ha pagado?</p>
+      <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-edit-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
+        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-edit-who" data-id="${CAJA}">💰 Caja</button></div>
+      ${d && d.closedAt ? '<p class="notice">Este gasto es de una jornada ya cerrada: el cierre de caja guardado no cambia, pero el reparto sí.</p>' : ''}
+      <div class="amount-box active"><span class="ab-label">Importe</span>
+        <span class="ab-value"><span id="editVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      ${renderKeypad()}
+      <label class="field"><span>¿De qué es?</span><input id="editConcept" type="text" value="${esc(f.concept)}" maxlength="120"></label>
+      <button id="editSave" class="btn primary big full" data-action="exp-edit-save" ${editValid() && changed && !f.saving ? '' : 'disabled'}>${changed ? 'Guardar cambios' : 'Sin cambios'}</button>
+    </div>
+  </div>`;
+}
+async function saveEditExpense() {
+  const f = state.expenseEdit;
+  if (!f || f.saving) return;                       // evita doble pulsación
+  if (!editValid()) { toast('Indica quién ha pagado, el importe y de qué es el gasto.', 'error'); return; }
+  const e = state.expenses.find(x => x.id === f.id);
+  if (!e || e.status === 'void') { state.expenseEdit = null; render(); return; }
+  const amount = parseEuros(f.text), concept = f.concept.trim();
+  if (f.partnerId === e.partnerId && amount === e.amountCents && concept === e.concept) { state.expenseEdit = null; render(); return; }
+  f.saving = true;
+  const prev = { ...e, history: [...(e.history || [])] };
+  const now = new Date().toISOString();
+  const entry = { at: now, prev: { partnerId: e.partnerId, amountCents: e.amountCents, concept: e.concept }, prevLabel: expenseLabel(e.partnerId, e.amountCents, e.concept) };
+  const partner = f.partnerId === CAJA ? { id: CAJA, name: 'Caja' } : state.partners.find(p => p.id === f.partnerId);
+  Object.assign(e, {
+    partnerId: partner.id, partnerName: partner.name, amountCents: amount, concept, editedAt: now, updatedAt: now,
+    history: [...(e.history || []), entry],
+    dayId: partner.id === CAJA ? (e.dayId || dayAt(e.createdAt)?.id || null) : e.dayId || null,
+  });
+  try {
+    await db.kvSet('expenses', state.expenses);
+    state.expenseEdit = null;
+    toast('Gasto actualizado.');
+  } catch (err) {
+    Object.assign(e, prev);
+    f.saving = false;
+    showError('NO se ha guardado el cambio: ' + err.message);
+  }
+  render();
+}
+
+function renderSettlement() {
+  if (!state.salesLoaded) return '<section class="card"><h2>Reparto final</h2><p class="empty">Calculando…</p></section>';
+  const r = settle(state.partners, state.sales, state.expenses);
+  const descuadre = state.days.filter(d => d.closedAt).reduce((a, d) => a + (d.diffCents || 0), 0);
+  const profitLabel = r.profitCents >= 0 ? 'Beneficio a repartir' : 'Pérdida a repartir';
+  return `
+  <section class="card" id="settlement">
+    <h2>Reparto final</h2>
+    ${currentDay() ? '<p class="notice">Hay una jornada abierta: el reparto cambiará con las próximas ventas y gastos.</p>' : ''}
+    <dl class="cash-sum">
+      <div><dt>Ventas de productos (${r.salesCount})</dt><dd>${formatEuros(r.productsCents)}</dd></div>
+      <div><dt>Gastos pagados por socios</dt><dd>− ${formatEuros(r.partnerExpensesCents)}</dd></div>
+      <div><dt>Gastos pagados con la caja</dt><dd>− ${formatEuros(r.cashBoxCents)}</dd></div>
+      <div><dt>Beneficio de las ventas</dt><dd>${formatEuros(r.productProfitCents)}</dd></div>
+      <div><dt>Propinas (total)</dt><dd>+ ${formatEuros(r.tipsCents)}</dd></div>
+      <div class="change"><dt>${profitLabel}</dt><dd class="${r.profitCents < 0 ? 'neg' : ''}">${formatEuros(r.profitCents)}</dd></div>
+    </dl>
+    ${r.cashBoxCents || state.expenses.some(e => e.partnerId === CAJA) ? `<button class="settle-row caja-row" data-action="partner-detail" data-id="${CAJA}"><div class="sr-head"><strong>💰 Gastos de caja</strong><span class="sr-more">Ver gastos ›</span></div><div class="sr-break">${formatEuros(r.cashBoxCents)} pagados con dinero de la caja: restan del beneficio, no se devuelven a nadie.</div></button>` : ''}
+    <div class="settle-list">${r.rows.map(x => `
+      <button class="settle-row" data-action="partner-detail" data-id="${x.id}" aria-label="Ver los gastos de ${esc(x.name)}">
+        <div class="sr-head"><strong>${esc(x.name)}</strong> <span class="muted">${pctLabel(x.pctBp)}</span><span class="sr-more">Ver gastos ›</span></div>
+        <div class="sr-total ${x.receivesCents < 0 ? 'neg' : ''}">${x.receivesCents < 0 ? 'Tiene que poner' : 'Se lleva'} <strong>${formatEuros(Math.abs(x.receivesCents))}</strong></div>
+        <div class="sr-break">Recupera lo que pagó ${formatEuros(x.paidCents)} · ${x.profitShareCents >= 0 ? 'beneficio' : 'pérdida'} ${formatEuros(x.profitShareCents)} · propinas ${formatEuros(x.tipShareCents)}</div>
+        <div class="sr-gain">Gana en total: <strong>${formatEuros(x.gainCents)}</strong></div>
+      </button>`).join('')}
+    </div>
+    <p class="${r.check ? 'ok-text' : 'warn-text'}">${r.check ? `✓ Cuadra al céntimo: entre todos os lleváis ${formatEuros(r.totalToShare - r.orphanCents)} = ventas + propinas${r.cashBoxCents ? ' − gastos pagados con la caja' : ''}${r.orphanCents ? ' − gastos de socios eliminados' : ''}.` : '⚠ El reparto no cuadra: revisa los datos.'}</p>
+    ${r.orphanExpenses.length ? `<p class="warn-text">Hay ${r.orphanExpenses.length} gasto(s) de personas que ya no están en la lista de socios (${formatEuros(r.orphanCents)}). No se reparten: vuelve a añadir al socio en Ajustes o anula esos gastos.</p>` : ''}
+    <p class="hint">Cómo se calcula: beneficio = ventas + propinas − todos los gastos (de socios y de caja). Cada socio recupera lo que pagó de su bolsillo y se lleva su porcentaje del beneficio (o asume su porcentaje de la pérdida).
+      Los céntimos que no se pueden dividir exacto se asignan para que la suma cuadre.
+      ${descuadre ? `<br>Los cierres de caja acumulan un descuadre de ${descuadre > 0 ? '+' : '−'}${formatEuros(Math.abs(descuadre))}: el reparto usa lo registrado en las ventas, no lo contado.` : ''}</p>
+  </section>`;
+}
+
+// ---------- Exportar a Excel ----------
+const EXCELJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js';
+function loadExcelJS() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  return new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = EXCELJS_URL;
+    sc.onload = () => (window.ExcelJS ? resolve(window.ExcelJS) : reject(new Error('librería no disponible')));
+    sc.onerror = () => reject(new Error('no se ha podido cargar la librería de Excel (¿hay conexión?)'));
+    document.head.appendChild(sc);
+  });
+}
+async function exportExcel(editionId) {
+  if (state.exporting) return;
+  state.exporting = true; render();
+  try {
+    const ed = editionId ? state.editions.find(e => e.id === editionId) : null;
+    const [ExcelJS, liveSales] = await Promise.all([loadExcelJS(), ed ? Promise.resolve(null) : db.getAllSales()]);
+    const src = ed ? ed : { name: state.edition.name, sales: liveSales, expenses: state.expenses, partners: state.partners, days: state.days, products: state.products };
+    const wb = buildWorkbook(ExcelJS, {
+      products: src.products, sales: src.sales, expenses: src.expenses, partners: src.partners, days: src.days, editionName: src.name,
+      settlement: settle(src.partners, src.sales, src.expenses), appVersion: APP_VERSION, generatedAt: new Date().toISOString(),
+    });
+    const slug = src.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'feria';
+    state.excelPreview = { wb, sheet: 0, filename: `caja-${slug}-${dayKey(new Date().toISOString())}.xlsx`, downloading: false };
+  } catch (err) {
+    showError('No se ha podido crear el Excel: ' + err.message);
+  } finally {
+    state.exporting = false; render();
+  }
+}
+
+async function downloadExcel() {
+  const xp = state.excelPreview;
+  if (!xp || xp.downloading) return;
+  xp.downloading = true; render();
+  try {
+    const buffer = await xp.wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const downloads = window.claude && window.claude.use ? await window.claude.use('downloads') : null;
+    if (downloads) {
+      try { await downloads.save({ filename: xp.filename, data: blob }); toast('Excel descargado.'); }
+      catch (err) { if (err && err.code === 'declined') toast('Descarga cancelada.'); else showError('No se ha podido descargar: ' + (err?.message || err?.code || err)); }
+    } else {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = xp.filename; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast('Excel descargado.');
+    }
+  } catch (err) {
+    showError('No se ha podido descargar: ' + err.message);
+  } finally {
+    if (state.excelPreview) state.excelPreview.downloading = false;
+    render();
+  }
+}
+
+// Vista previa: se pinta a partir del MISMO libro que se descarga.
+const pad2 = n => String(n).padStart(2, '0');
+function xlCellText(ws, cell) {
+  let v = cell.value;
+  if (v && typeof v === 'object' && 'formula' in v) {
+    const m = /SUBTOTAL\(109,([A-Z]+)(\d+):[A-Z]+(\d+)\)/.exec(v.formula);
+    if (!m) return '';
+    let sum = 0;
+    for (let r = +m[2]; r <= +m[3]; r++) { const x = ws.getCell(`${m[1]}${r}`).value; if (typeof x === 'number') sum += x; }
+    v = sum;
+  }
+  if (v === null || v === undefined) return '';
+  const fmt = cell.numFmt || '';
+  if (v instanceof Date) {
+    const d = `${pad2(v.getUTCDate())}/${pad2(v.getUTCMonth() + 1)}/${v.getUTCFullYear()}`, t = `${pad2(v.getUTCHours())}:${pad2(v.getUTCMinutes())}`;
+    if (fmt.includes('dd') && fmt.includes('hh')) return `${d} ${t}`;
+    if (fmt.includes('hh')) return t;
+    return d;
+  }
+  if (typeof v === 'number') {
+    if (fmt.includes('€')) return formatEuros(Math.round(v * 100));
+    if (fmt.includes('%')) return (v * 100).toFixed(2).replace('.', ',') + ' %';
+    return String(v).replace('.', ',');
+  }
+  return String(v);
+}
+function renderExcelPreview() {
+  const xp = state.excelPreview;
+  const sheets = xp.wb.worksheets;
+  const ws = sheets[xp.sheet] || sheets[0];
+  const cols = Math.max(1, ws.columnCount);
+  const MAX = 300;
+  const lastRow = ws.rowCount;
+  let rowsHtml = '';
+  for (let r = 1; r <= Math.min(lastRow, MAX); r++) {
+    const row = ws.getRow(r);
+    const isHeader = row.getCell(1).fill?.fgColor?.argb === 'FF1F6F43';
+    const isTotal = row.getCell(1).fill?.fgColor?.argb === 'FFE3F1E8';
+    const isGrey = row.getCell(1).font?.color?.argb === 'FF8A8A8A' && r > 3;
+    const isTitle = r <= 2 && !isHeader && [...Array(cols - 1)].every((_, k) => { const v = row.getCell(k + 2).value; return v === null || v === undefined || v === ''; });
+    const cells = [];
+    for (let c = 1; c <= cols; c++) {
+      const cell = row.getCell(c);
+      const txt = xlCellText(ws, cell);
+      const num = typeof cell.value === 'number' || (cell.value && typeof cell.value === 'object' && 'formula' in cell.value);
+      const neg = num && txt.trim().startsWith('-');
+      cells.push(`<${isHeader ? 'th' : 'td'} class="${num ? 'num' : ''}${neg ? ' neg' : ''}"${isTitle && c === 1 ? ` colspan="${cols}"` : ''}>${esc(txt)}</${isHeader ? 'th' : 'td'}>`);
+      if (isTitle && c === 1) break;
+    }
+    rowsHtml += `<tr class="${isHeader ? 'xl-h' : ''}${isTotal ? ' xl-t' : ''}${isGrey ? ' xl-g' : ''}${isTitle ? (r === 1 ? ' xl-title' : ' xl-sub') : ''}">${cells.join('')}</tr>`;
+  }
+  return `
+  <div class="overlay xl-overlay">
+    <div class="xl-preview" role="dialog" aria-label="Vista previa del Excel">
+      <div class="detail-head">
+        <h2>Vista previa del Excel</h2>
+        <button class="btn ghost" data-action="xl-close">Cerrar ✕</button>
+      </div>
+      <p class="muted small-np">${esc(xp.filename)} · ${sheets.length} hojas. Toca una pestaña para ver cada hoja.</p>
+      <div class="xl-tabs">${sheets.map((s, i) => `<button class="chip-btn ${i === xp.sheet ? 'sel' : ''}" data-action="xl-sheet" data-i="${i}">${esc(s.name)}</button>`).join('')}</div>
+      <div class="xl-table-wrap"><table class="xl-table">${rowsHtml}</table>
+        ${lastRow > MAX ? `<p class="hint">Se muestran las primeras ${MAX} filas de ${lastRow}. El archivo descargado las incluye todas.</p>` : ''}</div>
+      <div class="xl-actions">
+        <button class="btn" data-action="xl-close">Volver</button>
+        <button id="xlDownload" class="btn primary big" data-action="xl-download" ${xp.downloading ? 'disabled' : ''}>${xp.downloading ? 'Preparando…' : '⬇ Descargar Excel'}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+// ---------- Dividir la cuenta ----------
+function methodButtons() {
+  const d = state.draft;
+  return `
+        <div class="methods" role="radiogroup" aria-label="Método de pago">
+          <button class="method ${d.method === 'card' ? 'sel' : ''}" role="radio" aria-checked="${d.method === 'card'}" data-action="method" data-m="card">💳 Tarjeta</button>
+          <button class="method ${d.method === 'cash' ? 'sel' : ''}" role="radio" aria-checked="${d.method === 'cash'}" data-action="method" data-m="cash">💶 Efectivo</button>
+        </div>`;
+}
+function askSplit() {
+  const total = order().totalCents;
+  state.modal = {
+    title: '¿Entre cuántas personas?',
+    html: `<p>Total ${formatEuros(total)}. Se reparte a partes iguales (los céntimos sobrantes van a las primeras partes).</p>
+      <div class="split-n">${[2, 3, 4, 5, 6, 7, 8].map(n => `<button class="btn big" data-action="split-n" data-n="${n}">${n}<small>${formatEuros(Math.floor(total / n))}${total % n ? '+' : ''}</small></button>`).join('')}</div>`,
+    confirmLabel: 'Cancelar', noCancel: true, onConfirm: () => { state.modal = null; render(); },
+  };
+  render();
+}
+function startSplit(n) {
+  const total = order().totalCents;
+  state.draft.split = { n, forTotal: total, parts: splitEqual(total, n).map(amountCents => ({ amountCents, payment: null })), active: 0 };
+  state.draft.method = null; state.draft.cash = emptyCash(); state.draft.notice = null;
+  state.modal = null;
+  saveDraft(); render();
+}
+function removeSplit() {
+  if (paidParts()) { toast('Deshaz antes las partes cobradas.', 'error'); return; }
+  state.draft.split = null; state.draft.method = null; state.draft.cash = emptyCash();
+  saveDraft(); render();
+}
+function selectPart(i) {
+  const sp = state.draft.split; if (!sp || sp.parts[i].payment) return;
+  sp.active = i; state.draft.method = null; state.draft.cash = emptyCash();
+  saveDraft(); render();
+}
+function payPart() {
+  const sp = state.draft.split; if (!sp || sp.active === null) return;
+  const part = sp.parts[sp.active];
+  if (part.payment) return;                         // ya cobrada (doble pulsación)
+  const m = state.draft.method; if (!m) return;
+  let pay;
+  if (m === 'cash') {
+    const r = cashCalc(part.amountCents);
+    if (!r.valid) { toast(r.error, 'error'); return; }
+    pay = { method: 'cash', amountCents: part.amountCents, tipCents: r.tipCents, cashGivenCents: r.givenCents, changeCents: r.changeCents };
+  } else {
+    pay = { method: 'card', amountCents: part.amountCents, tipCents: 0, cashGivenCents: null, changeCents: null };
+  }
+  part.payment = pay;
+  const idx = sp.active + 1;
+  const next = sp.parts.findIndex(p => !p.payment);
+  sp.active = next === -1 ? null : next;
+  state.draft.method = null; state.draft.cash = emptyCash();
+  saveDraft(); render();
+  toast(`Parte ${idx} cobrada${pay.method === 'cash' ? ` · devolver ${formatEuros(pay.changeCents)}` : ' con tarjeta'}.`);
+}
+function undoPart(i) {
+  const sp = state.draft.split; if (!sp || !sp.parts[i].payment) return;
+  const p = sp.parts[i];
+  state.modal = {
+    title: `¿Deshacer la parte ${i + 1}?`, danger: true, confirmLabel: 'Sí, deshacer',
+    html: `<p>${p.payment.method === 'card' ? 'Tarjeta' : 'Efectivo'} · ${formatEuros(p.amountCents)}</p><p class="warn-box">Si ya se había cobrado, devuelve ese dinero al cliente${p.payment.method === 'card' ? ' (o anula la operación en el datáfono)' : ''}.</p>`,
+    onConfirm: () => { p.payment = null; sp.active = i; state.draft.method = null; state.draft.cash = emptyCash(); state.modal = null; saveDraft(); render(); },
+  };
+  render();
+}
+function renderSplit(o) {
+  const d = state.draft, sp = d.split;
+  const allPaid = sp.parts.every(p => p.payment);
+  const active = sp.active !== null ? sp.parts[sp.active] : null;
+  const paidTotal = sp.parts.filter(p => p.payment).reduce((a, p) => a + p.amountCents, 0);
+  return `
+    <div class="split-head">
+      <strong>Cuenta dividida entre ${sp.n}</strong>
+      ${paidParts() ? '' : '<button class="link" data-action="split-remove">Quitar división</button>'}
+    </div>
+    <div class="parts">${sp.parts.map((p, i) => `
+      <div class="part ${p.payment ? 'paid' : ''} ${sp.active === i ? 'active' : ''}">
+        <button class="part-main" data-action="split-part" data-i="${i}" ${p.payment ? 'disabled' : ''}>
+          <span>Parte ${i + 1}</span><strong>${formatEuros(p.amountCents)}</strong>
+          <span class="part-st">${p.payment ? `✓ ${p.payment.method === 'card' ? '💳 Tarjeta' : `💶 Efectivo · cambio ${formatEuros(p.payment.changeCents)}${p.payment.tipCents ? ` · propina ${formatEuros(p.payment.tipCents)}` : ''}`}` : sp.active === i ? 'Cobrando ahora…' : 'Pendiente'}</span>
+        </button>
+        ${p.payment ? `<button class="link" data-action="split-undo" data-i="${i}">Deshacer</button>` : ''}
+      </div>`).join('')}</div>
+    <p class="hint">Cobrado ${formatEuros(paidTotal)} de ${formatEuros(o.totalCents)}. La venta se guarda al confirmar, cuando estén todas las partes cobradas.</p>
+    ${active ? `
+      <h3 class="sub-h">Parte ${sp.active + 1}: ${formatEuros(active.amountCents)}</h3>
+      ${methodButtons()}
+      ${d.method === 'card' ? renderCard({ totalCents: active.amountCents }, { action: 'split-pay', label: `Cobrar parte ${sp.active + 1}`, part: true })
+        : d.method === 'cash' ? renderCash({ totalCents: active.amountCents }, { action: 'split-pay', label: `Cobrar parte ${sp.active + 1}` })
+        : '<p class="empty">Elige cómo paga esta parte.</p>'}` : ''}
+    ${allPaid ? `
+      <div class="co-confirm">
+        <button id="confirmBtn" class="btn primary big full" data-action="confirm">Confirmar cobro · ${sp.n} partes · ${formatEuros(o.totalCents)}</button>
+      </div>` : ''}`;
+}
+
+// ---------- Precio especial / descuento de una línea del pedido ----------
+function startLinePrice(productId) {
+  const line = state.draft.lines.find(l => l.productId === productId); if (!line) return;
+  state.linePrice = { productId, text: line.priceOverride !== undefined && line.priceOverride !== null ? centsToInput(line.priceOverride) : '' };
+  render();
+}
+function setLinePrice(cents) {
+  const lp = state.linePrice; if (!lp) return;
+  const line = state.draft.lines.find(l => l.productId === lp.productId);
+  if (line) { if (cents === null) delete line.priceOverride; else line.priceOverride = cents; }
+  state.linePrice = null;
+  saveDraft(); render();
+  toast(cents === null ? 'Precio normal.' : cents === 0 ? 'Invitación: 0,00 €.' : `Precio especial: ${formatEuros(cents)} / ud.`);
+}
+function saveLinePrice() {
+  const c = parseEuros(state.linePrice?.text);
+  if (c === null) { toast('Escribe el precio por unidad.', 'error'); return; }
+  setLinePrice(c);
+}
+function renderLinePrice() {
+  const lp = state.linePrice;
+  const p = state.products.find(x => x.id === lp.productId);
+  const line = state.draft.lines.find(l => l.productId === lp.productId);
+  if (!p || !line) { state.linePrice = null; return ''; }
+  const c = parseEuros(lp.text);
+  const list = p.priceCents;
+  return `
+  <div class="overlay edit-layer">
+    <div class="detail" role="dialog" aria-label="Precio especial">
+      <div class="detail-head"><h2>Precio especial</h2><button class="btn ghost" data-action="lp-cancel">Cancelar</button></div>
+      <p><strong>${line.qty} × ${esc(p.name)}</strong> · precio normal ${list === null ? 'pendiente' : formatEuros(list)}</p>
+      <p class="hint">Solo para este pedido; la carta no cambia. El descuento queda registrado en la venta y en las estadísticas.</p>
+      <div class="amount-box active"><span class="ab-label">Precio por unidad en este pedido</span>
+        <span class="ab-value"><span id="lpVal">${esc(lp.text)}</span>${lp.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      ${c !== null ? `<p class="hint">Total de la línea: <strong>${formatEuros(c * line.qty)}</strong>${list !== null && c < list ? ` · descuento ${formatEuros((list - c) * line.qty)}` : ''}${list !== null && c > list ? ' · más caro que el precio normal' : ''}</p>` : ''}
+      ${renderKeypad()}
+      <div class="lp-quick">
+        ${list !== null ? `<button class="btn" data-action="lp-normal">Precio normal (${formatEuros(list)})</button>` : ''}
+        <button class="btn" data-action="lp-free">Invitación (0 €)</button>
+      </div>
+      <button class="btn primary big full" data-action="lp-save" ${c === null ? 'disabled' : ''}>Aplicar${c !== null ? ' ' + formatEuros(c) + ' / ud.' : ''}</button>
+    </div>
+  </div>`;
+}
+
+// ---------- Combos: qué lleva cada producto ----------
+function compSummary(p) {
+  return (p.components || []).map(c => `${c.qty}× ${state.products.find(x => x.id === c.productId)?.name || '?'}`).join(', ');
+}
+function componentsSnapshot(productId) {
+  const p = state.products.find(x => x.id === productId);
+  if (!p || !p.components || !p.components.length) return null;
+  return p.components.map(c => ({ productId: c.productId, name: state.products.find(x => x.id === c.productId)?.name || '?', qty: c.qty }));
+}
+function startCompEdit(id) {
+  const p = state.products.find(x => x.id === id); if (!p) return;
+  state.compEdit = { productId: id, comps: Object.fromEntries((p.components || []).map(c => [c.productId, c.qty])) };
+  render();
+}
+function renderCompEdit() {
+  const ce = state.compEdit;
+  const p = state.products.find(x => x.id === ce.productId);
+  if (!p) { state.compEdit = null; return ''; }
+  const others = state.products.filter(x => x.id !== p.id && !(x.components && x.components.length));
+  const total = Object.values(ce.comps).reduce((a, b) => a + b, 0);
+  return `
+  <div class="overlay edit-layer">
+    <div class="detail" role="dialog" aria-label="Qué lleva ${esc(p.name)}">
+      <div class="detail-head"><h2>¿Qué lleva «${esc(p.name)}»?</h2><button class="btn ghost" data-action="comp-cancel">Cancelar</button></div>
+      <p class="hint">Solo para contar unidades servidas (por ejemplo, cuántas cervezas en total). El dinero sigue contando para «${esc(p.name)}». Déjalo todo a 0 si no es un combo. Los cambios valen para las ventas nuevas.</p>
+      <div class="comp-list">${others.map(o => `
+        <div class="comp-row ${ce.comps[o.id] ? 'on' : ''}">
+          <span>${esc(o.name)}</span>
+          <div class="qty">
+            <button class="qbtn" data-action="comp-qty" data-id="${o.id}" data-d="-1" aria-label="Quitar">−</button>
+            <span class="qnum">${ce.comps[o.id] || 0}</span>
+            <button class="qbtn" data-action="comp-qty" data-id="${o.id}" data-d="1" aria-label="Añadir">+</button>
+          </div>
+        </div>`).join('')}</div>
+      <button class="btn primary big full" data-action="comp-save">${total ? `Guardar (${total} producto${total === 1 ? '' : 's'})` : 'Guardar: no es un combo'}</button>
+    </div>
+  </div>`;
+}
+async function saveCompEdit() {
+  const ce = state.compEdit; const p = state.products.find(x => x.id === ce.productId);
+  if (!p) { state.compEdit = null; render(); return; }
+  const comps = Object.entries(ce.comps).filter(([, q]) => q > 0).map(([productId, qty]) => ({ productId, qty }));
+  p.components = comps.length ? comps : undefined;
+  state.compEdit = null;
+  await saveProducts();
+  toast(comps.length ? `«${p.name}» lleva: ${compSummary(p)}` : `«${p.name}» ya no es un combo.`);
+  render();
+}
+
+// ---------- Ediciones: finalizar la feria ----------
+function renderEditionCard() {
+  return `
+  <section class="card">
+    <h2>Feria</h2>
+    <p>Edición en curso: <strong>${esc(state.edition.name)}</strong></p>
+    <p class="hint">Cuando acabe la feria, pulsa «Finalizar feria»: se archiva todo (ventas, gastos, cierres de caja y reparto) para consultarlo y compararlo el año que viene, y la app queda limpia para la siguiente. La carta, los precios, los costes y los socios se mantienen.</p>
+    <button class="btn full" data-action="edition-finish">🏁 Finalizar feria…</button>
+    ${state.editions.length ? `
+    <h3 class="sub-h">Ferias archivadas</h3>
+    <ul class="sales">${[...state.editions].reverse().map(e => `
+      <li class="close-row"><span><strong>${esc(e.name)}</strong> · archivada el ${esc(fullLabel(e.archivedAt))}</span>
+        <span>${e.summary.count} ventas · ${formatEuros(e.summary.income)} · beneficio ${formatEuros(e.summary.profit)}</span>
+        <button class="link" data-action="edition-excel" data-id="${e.id}">👁 Ver Excel de ${esc(e.name)}</button></li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function askFinishEdition() {
+  if (currentDay()) {
+    state.modal = { title: 'Hay una jornada abierta', html: '<p>Finaliza el día (haz caja) antes de finalizar la feria.</p>', confirmLabel: 'Entendido', noCancel: true, onConfirm: () => { state.modal = null; render(); } };
+    render(); return;
+  }
+  if (state.draft.lines.length) {
+    state.modal = { title: 'Hay un pedido abierto', html: '<p>Cobra o cancela el pedido en curso antes de finalizar la feria.</p>', confirmLabel: 'Entendido', noCancel: true, onConfirm: () => { state.modal = null; render(); } };
+    render(); return;
+  }
+  const next = 'Feria ' + (parseInt((state.edition.name.match(/\d{4}/) || [new Date().getFullYear()])[0], 10) + 1);
+  state.modal = {
+    title: `¿Finalizar «${state.edition.name}»?`, danger: true, confirmLabel: 'Sí, finalizar y archivar',
+    editionName: next,
+    html: `<p>Se archivarán <strong>todas las ventas, gastos, cierres de caja y el reparto</strong> de esta feria. Podréis consultarlos y descargar su Excel, pero ya no se podrán modificar.</p>
+      <p>Se mantienen la carta, los precios, los costes y los socios.</p>
+      <p class="warn-box">Antes, revisa el reparto y descarga el Excel por si acaso.</p>
+      <label class="field"><span>Nombre de la próxima edición</span><input id="editionName" type="text" value="${esc(next)}"></label>`,
+    onConfirm: () => finishEdition(),
+  };
+  render();
+}
+
+async function finishEdition() {
+  if (state.finishing) return;                     // evita doble pulsación
+  state.finishing = true;
+  const btn = document.getElementById('modalConfirm'); if (btn) { btn.disabled = true; btn.textContent = 'Archivando…'; }
+  const nextName = ((state.modal && state.modal.editionName) || '').trim() || 'Feria ' + (new Date().getFullYear() + 1);
+  try {
+    const sales = await db.getAllSales();
+    const r = settle(state.partners, sales, state.expenses);
+    const ed = {
+      id: 'e-' + uuid(), name: state.edition.name, archivedAt: new Date().toISOString(),
+      sales, expenses: state.expenses, days: state.days, partners: state.partners, products: state.products,
+      summary: { count: r.salesCount, income: r.productsCents, tips: r.tipsCents, expenses: r.expensesCents, profit: r.profitCents },
+    };
+    const editions = [...state.editions, ed];
+    await db.kvSet('editions', editions);            // 1) primero se guarda el archivo
+    state.editions = editions;
+    await db.clearSales();                           // 2) después se limpia la edición en curso
+    await db.kvSet('expenses', []); await db.kvSet('days', []);
+    state.expenses = []; state.days = []; state.sales = []; state.salesCount = 0;
+    state.edition = { name: nextName }; await db.kvSet('edition', state.edition);
+    state.modal = null;
+    toast(`«${ed.name}» archivada. Empieza «${nextName}».`);
+  } catch (err) {
+    state.modal = null;
+    showError('No se ha podido finalizar la feria: ' + err.message + '. Revisa «Ferias archivadas» antes de repetir.');
+  } finally {
+    state.finishing = false;
+    render();
+  }
+}
+
+function renderCompare(st) {
+  if (!state.editions.length) return '';
+  const ed = state.editions.find(e => e.id === state.compareWith) || state.editions[state.editions.length - 1];
+  const old = computeStats(ed.sales, ed.expenses, ed.products, ed.days, null);
+  const oldProfit = settle(ed.partners, ed.sales, ed.expenses).profitCents;
+  const nowProfit = settle(state.partners, state.sales, state.expenses).profitCents;
+  const delta = (a, b) => { if (b === null || b === undefined || a === null || a === undefined || b === 0) return ''; const d = Math.round(((a - b) / Math.abs(b)) * 100); return `<span class="delta ${d >= 0 ? 'up' : 'down'}">${d >= 0 ? '▲' : '▼'} ${Math.abs(d)} %</span>`; };
+  const row = (label, a, b, fmt = v => v) => `<tr><th>${label}</th><td>${a === null || a === undefined ? '—' : fmt(a)}</td><td>${b === null || b === undefined ? '—' : fmt(b)}</td><td>${delta(a, b)}</td></tr>`;
+  const top = s => [...s.productRows].sort((x, y) => y.income - x.income).slice(0, 3).map(p => esc(p.name)).join(', ') || '—';
+  return `
+  <section class="card">
+    <h2>Comparar con otra feria</h2>
+    ${state.editions.length > 1 ? `<div class="day-filter">${state.editions.map(e => `<button class="chip-btn ${e.id === ed.id ? 'sel' : ''}" data-action="compare-with" data-id="${e.id}">${esc(e.name)}</button>`).join('')}</div>` : ''}
+    <div class="cmp-wrap"><table class="cmp">
+      <thead><tr><th></th><th>${esc(state.edition.name)}</th><th>${esc(ed.name)}</th><th>Cambio</th></tr></thead>
+      <tbody>
+        ${row('Ingresos por productos', st.income, old.income, formatEuros)}
+        ${row('Ventas válidas', st.count, old.count)}
+        ${row('Importe medio', st.avg, old.avg, formatEuros)}
+        ${row('Propinas', st.tips, old.tips, formatEuros)}
+        ${row('Beneficio real', nowProfit, oldProfit, formatEuros)}
+        ${row('% en efectivo', st.income ? Math.round(st.cash.income / st.income * 100) : null, old.income ? Math.round(old.cash.income / old.income * 100) : null, v => v + ' %')}
+        <tr><th>Más vendidos</th><td>${top(st)}</td><td>${top(old)}</td><td></td></tr>
+      </tbody>
+    </table></div>
+    <p class="hint">Se compara toda la feria en curso con la feria archivada. ${state.statsScope ? 'El filtro de jornada no se aplica a esta tabla.' : ''}</p>
+  </section>`;
+}
+
+function renderServed(st) {
+  if (!st.servedRows.length) return '';
+  const max = Math.max(...st.servedRows.map(r => r.total), 1);
+  return `
+  <section class="card">
+    <h2>Unidades servidas (contando combos)</h2>
+    <p class="hint">Sueltas + las que van dentro de los combos. Sirve para saber cuánto género preparar.</p>
+    <div class="hbars">${st.servedRows.map(r => `
+      <div class="hrow" data-tip="${esc(r.name)}: ${r.loose} sueltas + ${r.inCombos} en combos = ${r.total}">
+        <span class="hname">${esc(r.name)}</span>
+        <div class="htrack"><div class="hbar" style="width:${(r.total / max) * 100}%"></div></div>
+        <span class="hval">${r.total} ud.<small>${r.loose} sueltas · ${r.inCombos} en combos</small></span>
+      </div>`).join('')}</div>
+  </section>`;
+}
+
+// ---------- Estadísticas ----------
+function renderStats() {
+  if (!state.salesLoaded) return '<div class="loading">Calculando…</div>';
+  const days = [...state.days].sort((a, b) => a.openedAt.localeCompare(b.openedAt));
+  if (state.statsScope && !days.some(d => d.id === state.statsScope)) state.statsScope = null;
+  const scope = state.statsScope ? { dayId: state.statsScope } : null;
+  const st = computeStats(state.sales, state.expenses, state.products, state.days, scope);
+  const dayName = d => `Jornada ${days.indexOf(d) + 1} · ${dayLabel(dayKey(d.openedAt)).split(',')[0]}`;
+  const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+  const filters = `
+    <div class="day-filter stats-filter">
+      <button class="chip-btn ${!scope ? 'sel' : ''}" data-action="stats-scope" data-id="">Toda la feria</button>
+      ${days.map(d => `<button class="chip-btn ${scope && scope.dayId === d.id ? 'sel' : ''}" data-action="stats-scope" data-id="${d.id}">${esc(dayName(d))}${d.closedAt ? '' : ' (abierta)'}</button>`).join('')}
+    </div>`;
+  if (!st.count) return `<div class="stats">${filters}<p class="empty">Todavía no hay ventas válidas${scope ? ' en esta jornada' : ''} en «${esc(state.edition.name)}».</p>${renderCompare(st)}</div>`;
+
+  const tile = (label, value, sub = '') => `<div class="kpi"><span class="kpi-l">${label}</span><span class="kpi-v">${value}</span>${sub ? `<span class="kpi-s">${sub}</span>` : ''}</div>`;
+  const kpis = `
+    <div class="kpis">
+      ${tile('Ingresos por productos', formatEuros(st.income), 'sin propinas')}
+      ${tile('Ventas válidas', st.count, `${st.units} productos vendidos`)}
+      ${tile('Importe medio por pedido', formatEuros(st.avg), `mediana ${formatEuros(st.median)} · ${st.itemsPerOrder.toFixed(1).replace('.', ',')} productos/pedido`)}
+      ${tile('Propinas', formatEuros(st.tips), 'aparte de los ingresos')}
+      ${tile('Hora punta', st.peak ? `${pad2(st.peak.h)}–${pad2((st.peak.h + 1) % 24)} h` : '—', st.peak ? `${formatEuros(st.peak.income)} en ${st.peak.n} ${st.peak.n === 1 ? 'venta' : 'ventas'}` : '')}
+      ${tile('Anuladas', st.voidCount, st.voidCount ? `${formatEuros(st.voidAmount)} que no cuentan` : 'ninguna')}
+      ${tile('Descuentos e invitaciones', formatEuros(st.discount), st.discountedUnits ? `${st.discountedUnits} producto(s) con precio especial${st.freeUnits ? ` · ${st.freeUnits} invitado(s)` : ''}` : 'ninguno')}
+    </div>`;
+
+  // Efectivo vs tarjeta: barra 100 % con etiquetas
+  const cp = pct(st.cash.income, st.income), kp = 100 - cp;
+  const methods = `
+    <section class="card">
+      <h2>Efectivo y tarjeta</h2>
+      <div class="split-bar" role="img" aria-label="Efectivo ${cp} %, tarjeta ${kp} %">
+        ${st.cash.income ? `<div class="sb pay-cash" style="flex:${st.cash.income}" data-tip="Efectivo: ${formatEuros(st.cash.income)} · ${st.cash.n} ventas · ${cp} %"></div>` : ''}
+        ${st.card.income ? `<div class="sb pay-card" style="flex:${st.card.income}" data-tip="Tarjeta: ${formatEuros(st.card.income)} · ${st.card.n} ventas · ${kp} %"></div>` : ''}
+      </div>
+      <div class="split-legend">
+        <span><i class="sw pay-cash"></i>💶 Efectivo <strong>${formatEuros(st.cash.income)}</strong> · ${cp} % · ${st.cash.n} ${st.cash.n === 1 ? 'pago' : 'pagos'}</span>
+        <span><i class="sw pay-card"></i>💳 Tarjeta <strong>${formatEuros(st.card.income)}</strong> · ${kp} % · ${st.card.n} ${st.card.n === 1 ? 'pago' : 'pagos'}</span>
+      </div>
+      ${st.splitCount ? `<p class="hint">${st.splitCount} cuenta(s) dividida(s): cada parte cuenta en su método. Por eso el número de pagos puede ser mayor que el de ventas.</p>` : ''}
+    </section>`;
+
+  // Ventas por hora: barras verticales (un color: magnitud)
+  const maxH = Math.max(...st.hours.map(h => h.income), 1);
+  const hoursChart = `
+    <section class="card">
+      <h2>Ventas por hora</h2>
+      <p class="hint">Ingresos por franja horaria (hora de España). Toca una barra para ver el detalle.</p>
+      <div class="vbars" role="img" aria-label="Ingresos por hora">
+        ${st.hours.map(h => `
+          <div class="vcol" data-tip="${pad2(h.h)}:00–${pad2((h.h + 1) % 24)}:00 · ${formatEuros(h.income)} · ${h.n} ${h.n === 1 ? 'venta' : 'ventas'}">
+            <span class="vval">${h.income ? Math.round(h.income / 100) + '€' : ''}</span>
+            <div class="vbar ${st.peak && h.h === st.peak.h ? 'peak' : ''}" style="height:${h.income ? Math.max(4, (h.income / maxH) * 100) : 0}%"></div>
+            <span class="vlab">${pad2(h.h)}h</span>
+          </div>`).join('')}
+      </div>
+    </section>`;
+
+  // Por jornada (solo toda la feria)
+  const dayRows = st.byDay.filter(d => d.count || d.closedAt);
+  const maxD = Math.max(...dayRows.map(d => d.income), 1);
+  const byDay = !scope && dayRows.length ? `
+    <section class="card">
+      <h2>Ventas por jornada</h2>
+      <div class="hbars">
+        ${dayRows.map(d => `
+          <div class="hrow" data-tip="Jornada ${d.n}: ${formatEuros(d.income)} · ${d.count} ventas · efectivo ${formatEuros(d.cash)} · tarjeta ${formatEuros(d.card)}">
+            <span class="hname">Jornada ${d.n} · ${esc(dayLabel(dayKey(d.openedAt)).split(',')[0])}</span>
+            <div class="htrack"><div class="hbar" style="width:${(d.income / maxD) * 100}%"></div></div>
+            <span class="hval">${formatEuros(d.income)} <small>${d.count} ventas${d.diff !== null && d.diff !== 0 ? ` · caja ${d.diff > 0 ? '+' : '−'}${formatEuros(Math.abs(d.diff))}` : ''}</small></span>
+          </div>`).join('')}
+      </div>
+    </section>` : '';
+
+  // Productos: ranking
+  const sortKey = state.statsSort;
+  const rows = [...st.productRows].sort((a, b) => sortKey === 'units' ? b.units - a.units : sortKey === 'margin' ? (b.margin ?? -Infinity) - (a.margin ?? -Infinity) : b.income - a.income);
+  const metric = r => sortKey === 'units' ? r.units : sortKey === 'margin' ? (r.margin ?? 0) : r.income;
+  const maxP = Math.max(...rows.map(r => Math.max(0, metric(r))), 1);
+  const products = `
+    <section class="card">
+      <h2>Productos</h2>
+      <div class="seg" role="radiogroup" aria-label="Ordenar productos">
+        <button class="${sortKey === 'income' ? 'sel' : ''}" data-action="stats-sort" data-s="income">Por ingresos</button>
+        <button class="${sortKey === 'units' ? 'sel' : ''}" data-action="stats-sort" data-s="units">Por unidades</button>
+        <button class="${sortKey === 'margin' ? 'sel' : ''}" data-action="stats-sort" data-s="margin">Por margen</button>
+      </div>
+      <div class="hbars">
+        ${rows.map((r, i) => `
+          <div class="hrow" data-tip="${esc(r.name)}: ${r.units} ud. · ${formatEuros(r.income)} · ${Math.round(r.share * 100)} % de los ingresos${r.margin !== null ? ` · margen ${formatEuros(r.margin)}` : ' · falta el coste'}">
+            <span class="hname">${i + 1}. ${esc(r.name)}</span>
+            <div class="htrack"><div class="hbar" style="width:${Math.max(0, metric(r)) / maxP * 100}%"></div></div>
+            <span class="hval">${sortKey === 'units' ? `${r.units} ud.` : sortKey === 'margin' ? (r.margin !== null ? formatEuros(r.margin) : '<small>falta coste</small>') : formatEuros(r.income)}
+              <small>${sortKey === 'units' ? formatEuros(r.income) : `${r.units} ud. · ${Math.round(r.share * 100)} %`}</small></span>
+          </div>`).join('')}
+      </div>
+      ${st.notSold.length ? `<p class="hint">Sin ventas${scope ? ' en esta jornada' : ''}: ${esc(st.notSold.join(', '))}.</p>` : ''}
+    </section>`;
+
+  // Costes y beneficio
+  const c = st.cost;
+  const costs = `
+    <section class="card">
+      <h2>Costes y beneficio</h2>
+      <dl class="cash-sum">
+        <div><dt>Ingresos por productos</dt><dd>${formatEuros(st.income)}</dd></div>
+        <div><dt>Coste estimado de lo vendido</dt><dd>${c.complete ? '− ' + formatEuros(c.known) : `<span class="warn-text">incompleto</span>`}</dd></div>
+        <div><dt>Margen bruto estimado</dt><dd>${c.grossMargin !== null ? formatEuros(c.grossMargin) : '—'}</dd></div>
+      </dl>
+      ${c.complete ? '' : `<p class="warn-box">Falta el coste por unidad de: <strong>${esc(st.productRows.filter(p => p.missingCostUnits).map(p => p.name).join(', '))}</strong>. Sin él, el margen no se puede calcular entero. Ponlos en Ajustes → Carta (solo cuenta para ventas nuevas).</p>`}
+      <dl class="cash-sum">
+        <div><dt>${scope ? 'Gastos de caja de esta jornada' : 'Gastos reales apuntados (socios + caja)'}</dt><dd>− ${formatEuros(st.realExpenses)}</dd></div>
+        ${scope ? '' : `<div class="change"><dt>Beneficio real (con propinas)</dt><dd class="${st.income + st.tips - st.realExpenses < 0 ? 'neg' : ''}">${formatEuros(st.income + st.tips - st.realExpenses)}</dd></div>`}
+      </dl>
+      <p class="hint">El <strong>beneficio real</strong> (el del reparto) usa los gastos apuntados en «Gastos». El <strong>coste por unidad</strong> solo sirve para ver qué productos dejan más margen: no se resta otra vez, para no contar dos veces lo mismo.${scope ? ' Los gastos de los socios son de toda la feria y no se asignan a una jornada.' : ''}</p>
+    </section>`;
+
+  return `<div class="stats">${filters}${kpis}${methods}${hoursChart}${byDay}${products}${renderServed(st)}${costs}${renderCompare(computeStats(state.sales, state.expenses, state.products, state.days, null))}</div>`;
+}
+
+// Tooltip para las gráficas (ratón o toque)
+function showTip(el) {
+  const tip = document.getElementById('tip'); if (!tip) return;
+  tip.textContent = el.dataset.tip;
+  const r = el.getBoundingClientRect();
+  tip.classList.add('show');
+  const tw = tip.offsetWidth;
+  tip.style.left = Math.max(8, Math.min(window.innerWidth - tw - 8, r.left + r.width / 2 - tw / 2)) + 'px';
+  tip.style.top = Math.max(8, r.top - tip.offsetHeight - 8) + 'px';
+}
+function hideTip() { document.getElementById('tip')?.classList.remove('show'); }
+let tipShownAt = 0;
+document.addEventListener('pointerover', e => { const el = e.target.closest('[data-tip]'); if (el) { showTip(el); tipShownAt = Date.now(); } });
+document.addEventListener('pointerout', e => { if (e.pointerType === 'mouse' && e.target.closest('[data-tip]')) hideTip(); });
+document.addEventListener('click', e => { const el = e.target.closest('[data-tip]'); if (el) { showTip(el); tipShownAt = Date.now(); } else hideTip(); }, true);
+document.addEventListener('scroll', () => { if (Date.now() - tipShownAt > 400) hideTip(); }, true);
+
+// ---------- Historial y anulaciones ----------
+async function loadSales() {
+  try {
+    state.sales = await db.getAllSales();
+    state.salesLoaded = true;
+    state.salesCount = state.sales.length;
+    if (state.view === 'history' || onExpenses() || state.view === 'stats' || state.view === 'kitchen') { kitchenNoteSeen(); render(); }
+  } catch (err) { showError('No se ha podido leer el historial: ' + err.message); }
+}
+
+const methodLabel = m => m === 'card' ? 'Tarjeta' : m === 'cash' ? 'Efectivo' : m === 'split' ? 'Cuenta dividida' : m;
+const shortId = id => id.slice(0, 8).toUpperCase();
+
+function renderHistory() {
+  if (!state.salesLoaded) return '<div class="loading">Cargando historial…</div>';
+  const sales = [...state.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  if (!sales.length) return `<div class="history">${renderDaysHistory()}<p class="empty">Todavía no hay ventas registradas.</p></div>`;
+  const days = [...new Set(sales.map(s => dayKey(s.createdAt)))];
+  if (state.histDay && !days.includes(state.histDay)) state.histDay = null;
+  const shownDays = state.histDay ? [state.histDay] : days;
+  const m = state.histMethod;
+  const sumOf = (list, f) => list.reduce((a, s) => a + f(s), 0);
+  const groups = shownDays.map(day => {
+    const all = sales.filter(s => dayKey(s.createdAt) === day);
+    const list = m === 'all' ? all : all.filter(s => paymentsOf(s).some(p => p.method === m));
+    const amt = (s, mm) => paymentsOf(s).filter(p => p.method === mm).reduce((a, p) => a + p.amountCents, 0);
+    if (!list.length) return '';
+    const valid = list.filter(s => s.status !== 'void');
+    const income = m === 'all' ? sumOf(valid, s => s.totalCents) : sumOf(valid, s => amt(s, m));
+    const tips = sumOf(valid, s => s.tipCents || 0);
+    const cardV = valid.filter(s => paymentsOf(s).some(p => p.method === 'card')), cashV = valid.filter(s => paymentsOf(s).some(p => p.method === 'cash'));
+    const voided = list.length - valid.length;
+    return `
+    <section class="day">
+      <h3 class="day-head">${esc(dayLabel(day))}</h3>
+      <div class="day-totals">
+        <div class="dt-main"><span>${valid.length} ${valid.length === 1 ? 'venta' : 'ventas'} ${m === 'card' ? 'con tarjeta' : m === 'cash' ? 'en efectivo' : (valid.length === 1 ? 'válida' : 'válidas')}</span><strong>${formatEuros(income)}</strong></div>
+        ${m === 'all' ? `
+        <div class="dt-split">
+          <span class="mbadge cash">💶 Efectivo ${cashV.length} · <b>${formatEuros(sumOf(valid, s => amt(s, 'cash')))}</b></span>
+          <span class="mbadge card">💳 Tarjeta ${cardV.length} · <b>${formatEuros(sumOf(valid, s => amt(s, 'card')))}</b></span>
+        </div>` : ''}
+        <div class="dt-extra">Propinas ${formatEuros(tips)}${voided ? ` · <span class="void-txt">${voided} anulada(s), no cuentan</span>` : ''}</div>
+      </div>
+      <ul class="sales">${list.map(s => `
+        <li><button class="sale-row ${s.status === 'void' ? 'is-void' : ''}" data-action="open-sale" data-id="${esc(s.id)}">
+          <span class="s-time">${s.orderNo ? `<b class="s-no">#${s.orderNo}</b> ` : ''}${timeLabel(s.createdAt)}</span>
+          <span class="s-items">${esc(s.items.map(i => `${i.qty}× ${i.name}`).join(', '))}</span>
+          <span class="s-meth">${s.method === 'split' ? `<span class="mbadge split">➗ Dividida ${s.payments.length}</span>${['cash', 'card'].map(mm => { const n = s.payments.filter(p => p.method === mm).length; return n ? `<span class="mbadge ${mm}">${mm === 'card' ? '💳' : '💶'} ${n}</span>` : ''; }).join('')}` : `<span class="mbadge ${s.method}">${s.method === 'card' ? '💳 Tarjeta' : '💶 Efectivo'}</span>`}${s.tipCents ? ` +${formatEuros(s.tipCents)} propina` : ''}</span>
+          <span class="s-total">${formatEuros(s.totalCents)}</span>
+          ${s.status === 'void' ? '<span class="tag void">ANULADA</span>' : ''}
+        </button></li>`).join('')}
+      </ul>
+    </section>`;
+  }).join('');
+  return `
+  <div class="history">
+    <div class="method-filter" role="radiogroup" aria-label="Filtrar por método de pago">
+      <button class="mf ${m === 'all' ? 'sel' : ''}" data-action="hist-method" data-m="all">Todas</button>
+      <button class="mf card ${m === 'card' ? 'sel' : ''}" data-action="hist-method" data-m="card">💳 Tarjeta</button>
+      <button class="mf cash ${m === 'cash' ? 'sel' : ''}" data-action="hist-method" data-m="cash">💶 Efectivo</button>
+    </div>
+    <div class="day-filter">
+      <button class="chip-btn ${!state.histDay ? 'sel' : ''}" data-action="hist-day" data-day="">Todos los días</button>
+      ${days.map(d => `<button class="chip-btn ${state.histDay === d ? 'sel' : ''}" data-action="hist-day" data-day="${d}">${esc(dayLabel(d))}</button>`).join('')}
+    </div>
+    <p class="hint">Toca una venta para ver el detalle o anularla. Las ventas anuladas se conservan, marcadas, y no cuentan en totales ni estadísticas.</p>
+    ${groups.trim() ? groups : `<p class="empty">No hay ventas ${m === 'card' ? 'con tarjeta' : 'en efectivo'}${state.histDay ? ' ese día' : ''}.</p>`}
+    ${renderDaysHistory()}
+  </div>`;
+}
+
+function renderSaleDetail() {
+  const s = state.sales.find(x => x.id === state.openSaleId);
+  if (!s) { state.openSaleId = null; return ''; }
+  const isVoid = s.status === 'void';
+  return `
+  <div class="overlay">
+    <div class="detail" role="dialog" aria-label="Detalle de la venta">
+      <div class="detail-head">
+        <h2>${s.orderNo ? `Pedido ${s.orderNo}` : `Venta ${shortId(s.id)}`}</h2>
+        <button class="btn ghost" data-action="close-sale">Cerrar ✕</button>
+      </div>
+      ${isVoid ? `<p class="void-banner">ANULADA el ${esc(fullLabel(s.voidedAt))}${s.voidReason ? `<br>Motivo: ${esc(s.voidReason)}` : ''}<br>No cuenta en totales ni estadísticas.</p>` : '<p class="ok-banner">Venta válida</p>'}
+      <p class="muted">${esc(fullLabel(s.createdAt))}</p>
+      <table class="items">
+        <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Importe</th></tr></thead>
+        <tbody>${s.items.map(i => `<tr><td>${esc(i.name)}${i.special ? ` <small class="special">precio especial${i.listPriceCents !== null && i.listPriceCents !== undefined && i.listPriceCents !== i.unitPriceCents ? ` (normal ${formatEuros(i.listPriceCents)})` : ''}</small>` : ''}</td><td>${i.qty}</td><td>${formatEuros(i.unitPriceCents)}</td><td>${formatEuros(i.lineTotalCents)}</td></tr>`).join('')}</tbody>
+      </table>
+      <dl class="cash-sum">
+        ${s.discountCents ? `<div><dt>Descuentos aplicados</dt><dd>− ${formatEuros(s.discountCents)}</dd></div>` : ''}
+        <div><dt>Total productos</dt><dd>${formatEuros(s.totalCents)}</dd></div>
+        <div><dt>Método de pago</dt><dd>${methodLabel(s.method)}</dd></div>
+        ${s.method === 'split' ? s.payments.map((p, i) => `<div><dt>Parte ${i + 1} · ${methodLabel(p.method)}</dt><dd>${formatEuros(p.amountCents)}${p.method === 'cash' ? ` <small>(entregó ${formatEuros(p.cashGivenCents)}, cambio ${formatEuros(p.changeCents)})</small>` : ''}</dd></div>`).join('') : ''}
+        ${s.method === 'cash' ? `
+        <div><dt>Efectivo entregado</dt><dd>${formatEuros(s.cashGivenCents)}</dd></div>
+        <div><dt>Cambio devuelto</dt><dd>${formatEuros(s.changeCents)}</dd></div>` : ''}
+        <div><dt>Propina</dt><dd>${formatEuros(s.tipCents || 0)}</dd></div>
+      </dl>
+      <p class="muted small">Identificador: ${esc(s.id)}</p>
+      ${state.printing.enabled ? `<button class="btn full" data-action="reprint" data-id="${esc(s.id)}">🖨 Imprimir ticket${saleNeedsTicket(s) ? '' : ' (no lleva comida)'}</button>` : ''}
+      ${isVoid ? '' : `<button class="btn danger full" data-action="void-sale" data-id="${esc(s.id)}">Anular esta venta</button>`}
+    </div>
+  </div>`;
+}
+
+function renderModal(m) {
+  return `
+  <div class="overlay modal-layer">
+    <div class="modal" role="alertdialog" aria-label="${esc(m.title)}">
+      <h2>${esc(m.title)}</h2>
+      ${m.html}
+      <div class="modal-btns ${m.noCancel ? 'single' : ''}">
+        ${m.noCancel ? '' : `<button class="btn" data-action="modal-cancel">${esc(m.cancelLabel || 'Volver')}</button>`}
+        <button id="modalConfirm" class="btn ${m.danger ? 'danger' : 'primary'}" data-action="modal-confirm">${esc(m.confirmLabel || 'Aceptar')}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function askVoid(id) {
+  const s = state.sales.find(x => x.id === id);
+  if (!s || s.status === 'void') { toast('Esta venta ya está anulada.'); return; }
+  state.modal = {
+    title: '¿Anular esta venta?',
+    danger: true,
+    confirmLabel: 'Sí, anular',
+    html: `
+      <p><strong>${formatEuros(s.totalCents)}</strong> · ${methodLabel(s.method)} · ${timeLabel(s.createdAt)}</p>
+      <p class="warn-box">Anular <strong>solo marca el registro</strong> como no válido para que no cuente.
+        <strong>No devuelve dinero</strong> al cliente${paymentsOf(s).some(p => p.method === 'card') ? ' ni <strong>revierte el cobro en el datáfono</strong>: si hay que devolverlo, hazlo desde el datáfono' : ': si hay que devolver efectivo, hazlo a mano'}.</p>
+      <p class="hint">No confundir con «Cancelar pedido», que solo vacía un pedido que aún no se ha cobrado.</p>
+      <label class="field"><span>Motivo (opcional)</span><input id="voidReason" type="text" placeholder="Ej.: me equivoqué de producto"></label>`,
+    onConfirm: () => doVoid(id),
+  };
+  render();
+}
+
+async function doVoid(id) {
+  if (state.voiding) return;          // evita doble pulsación
+  state.voiding = true;
+  const btn = document.getElementById('modalConfirm');
+  if (btn) { btn.disabled = true; btn.textContent = 'Anulando…'; }
+  const reason = (document.getElementById('voidReason')?.value || '').trim();
+  try {
+    const r = await db.voidSale(id, reason, null);
+    state.modal = null;
+    if (r.notFound) toast('No se ha encontrado la venta.', 'error');
+    else {
+      const i = state.sales.findIndex(x => x.id === id);
+      if (i >= 0 && r.sale) state.sales[i] = r.sale;
+      toast(r.already ? 'Esta venta ya estaba anulada.' : 'Venta anulada. No se ha devuelto dinero automáticamente.');
+    }
+  } catch (err) {
+    state.modal = null;
+    showError('No se ha podido anular: ' + err.message);
+  } finally {
+    state.voiding = false;
+    render();
+  }
+}
+
+// ---------- Eventos ----------
+async function onClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  const a = el.dataset.action;
+  if (a === 'dismiss-success') {
+    if (el.classList.contains('overlay') && e.target !== el) return; // solo fondo o botón
+    state.lastSale = null; render(); return;
+  }
+  switch (a) {
+    case 'add': addToOrder(el.dataset.id); break;
+    case 'inc': changeQty(el.dataset.id, 1); break;
+    case 'dec': changeQty(el.dataset.id, -1); break;
+    case 'remove': removeLine(el.dataset.id); break;
+    case 'cancel-order': cancelOrder(); break;
+    case 'checkout': goCheckout(); break;
+    case 'back': backToOrder(); break;
+    case 'method': selectMethod(el.dataset.m); break;
+    case 'quick': {
+      state.draft.cash.givenText = centsToInput(parseInt(el.dataset.v, 10));
+      state.draft.cash.forTotal = payTotal();
+      if (state.draft.cash.tipMode === 'partial') state.draft.cash.target = 'tip';
+      saveDraft(); render(); break;
+    }
+    case 'tipmode': {
+      state.draft.cash.tipMode = el.dataset.t;
+      if (el.dataset.t !== 'partial') state.draft.cash.tipText = '';
+      state.draft.cash.target = el.dataset.t === 'partial' && state.draft.cash.givenText ? 'tip' : 'given';
+      saveDraft(); render();
+      break;
+    }
+    case 'cash-target': state.draft.cash.target = el.dataset.t; saveDraft(); render(); break;
+    case 'key': cashKey(el.dataset.k); break;
+    case 'day-open': openDay(); break;
+    case 'exp-who': if (!state.expenseForm) state.expenseForm = newExpenseForm(); state.expenseForm.partnerId = el.dataset.id; render(); break;
+    case 'exp-save': saveExpense(); break;
+    case 'export-excel': exportExcel(); break;
+    case 'set-sec': state.setSec = el.dataset.sec; if (state.setSec === 'gastos') loadSales(); render(); break;
+    case 'print-enable': setPrinting(el.dataset.on === '1'); break;
+    case 'print-connect': connectPrinter(); break;
+    case 'print-test': testPrint(); break;
+    case 'reprint': { const s = state.sales.find(x => x.id === el.dataset.id) || (state.lastSale && state.lastSale.id === el.dataset.id ? state.lastSale : null); if (s) printSale(s, false); break; }
+    case 'stats-scope': state.statsScope = el.dataset.id || null; render(); break;
+    case 'comp-edit': startCompEdit(el.dataset.id); break;
+    case 'line-price': startLinePrice(el.dataset.id); break;
+    case 'open-biz': openBusiness(el.dataset.id); break;
+    case 'switch-biz': switchBusiness(); break;
+    case 'biz-rename': { const b = state.businesses.find(x => x.id === el.dataset.id); state.bizEdit = { id: b.id, name: b.name }; render(); document.getElementById('bizName')?.select(); break; }
+    case 'biz-add': state.bizEdit = { id: null, name: '' }; render(); document.getElementById('bizName')?.focus(); break;
+    case 'biz-cancel': state.bizEdit = null; render(); break;
+    case 'biz-save': {
+      const name = (document.getElementById('bizName')?.value || '').trim();
+      if (!name) { toast('Escribe un nombre.', 'error'); break; }
+      if (state.businesses.some(x => x.name.toLowerCase() === name.toLowerCase() && x.id !== state.bizEdit.id)) { toast('Ya hay un negocio con ese nombre.', 'error'); break; }
+      if (state.bizEdit.id) {
+        const b = state.businesses.find(x => x.id === state.bizEdit.id);
+        if (CLOUD) {
+          await loadCloud();
+          if (!(await cloud.currentUser(b.id))) { toast('Para renombrarlo, entra antes en el negocio con su código.', 'error'); break; }
+          cloud.renameInDirectory(b.id, name).catch(err => toast('No se ha podido guardar el nombre: ' + err.message, 'error'));
+        }
+        b.name = name; delete b.provisional;
+      } else { const id = 'n-' + uuid().slice(0, 8); state.businesses.push({ id, name, dbName: 'caja-' + id, claimed: false }); }
+      saveRegistry(); state.bizEdit = null; render(); toast('Negocio guardado.');
+      break;
+    }
+    case 'pin': pinKey(el.dataset.k); break;
+    case 'code-back': state.codeForm = null; switchBusiness(); break;
+    case 'code-mode': state.codeForm = { mode: el.dataset.m, text: '', first: null, error: null, busy: false }; render(); break;
+    case 'biz-logout': askLogout(); break;
+    case 'split-start': askSplit(); break;
+    case 'split-n': startSplit(parseInt(el.dataset.n, 10)); break;
+    case 'split-remove': removeSplit(); break;
+    case 'split-part': selectPart(parseInt(el.dataset.i, 10)); break;
+    case 'split-pay': payPart(); break;
+    case 'split-undo': undoPart(parseInt(el.dataset.i, 10)); break;
+    case 'lp-save': saveLinePrice(); break;
+    case 'lp-normal': setLinePrice(null); break;
+    case 'lp-free': setLinePrice(0); break;
+    case 'lp-cancel': state.linePrice = null; render(); break;
+    case 'comp-qty': { const c = state.compEdit; const id = el.dataset.id; c.comps[id] = Math.max(0, Math.min(20, (c.comps[id] || 0) + parseInt(el.dataset.d, 10))); render(); break; }
+    case 'comp-save': saveCompEdit(); break;
+    case 'comp-cancel': state.compEdit = null; render(); break;
+    case 'edition-finish': askFinishEdition(); break;
+    case 'edition-excel': exportExcel(el.dataset.id); break;
+    case 'compare-with': state.compareWith = el.dataset.id || null; render(); break;
+    case 'stats-sort': state.statsSort = el.dataset.s; render(); break;
+    case 'xl-sheet': state.excelPreview.sheet = parseInt(el.dataset.i, 10); render(); document.querySelector('.xl-table-wrap')?.scrollTo(0, 0); break;
+    case 'xl-close': state.excelPreview = null; render(); break;
+    case 'xl-download': downloadExcel(); break;
+    case 'exp-void': askVoidExpense(el.dataset.id); break;
+    case 'exp-edit': startEditExpense(el.dataset.id); break;
+    case 'exp-edit-who': state.expenseEdit.partnerId = el.dataset.id; render(); break;
+    case 'exp-edit-save': saveEditExpense(); break;
+    case 'exp-edit-cancel': state.expenseEdit = null; render(); break;
+    case 'partner-detail': state.partnerDetail = el.dataset.id; render(); break;
+    case 'partner-detail-close': state.partnerDetail = null; render(); break;
+    case 'day-close-start': startCloseDay(); break;
+    case 'day-close-confirm': confirmCloseDay(); break;
+    case 'day-close-cancel': state.dayForm = null; render(); break;
+    case 'day-closed-ok': state.dayForm = null; render(); break;
+    case 'confirm': confirmSale(); break;
+    case 'sheet': state.sheetOpen = el.dataset.open === '1'; render(); break;
+    case 'view':
+      state.view = el.dataset.view; state.sheetOpen = false;
+      if (state.view === 'expenses') { state.view = 'settings'; state.setSec = 'gastos'; }
+      if (state.view === 'settings') refreshStorageInfo();
+      if (state.view === 'history' || onExpenses() || state.view === 'stats' || state.view === 'kitchen') loadSales();
+      kitchenWatch();
+      render(); break;
+    case 'ticket-toggle': { state.draft.ticket = !ticketWanted(order()); saveDraft(); render(); break; }
+    case 'print-always': setPrinting(true, el.dataset.on === '1'); break;
+    case 'kitchen-enable': setKitchen(el.dataset.on === '1'); break;
+    case 'k-line': kitchenToggleLine(el.dataset.id, +el.dataset.i); break;
+    case 'k-all': kitchenAllDone(el.dataset.id); break;
+    case 'k-undo': kitchenUndo(el.dataset.id); break;
+    case 'k-sound': enableSound(); break;
+    case 'k-only': setKitchenOnly(el.dataset.on === '1'); break;
+    case 'hist-day': state.histDay = el.dataset.day || null; render(); break;
+    case 'hist-method': state.histMethod = el.dataset.m; render(); break;
+    case 'open-sale': state.openSaleId = el.dataset.id; render(); break;
+    case 'close-sale': state.openSaleId = null; render(); break;
+    case 'void-sale': askVoid(el.dataset.id); break;
+    case 'modal-cancel': state.modal = null; render(); break;
+    case 'modal-confirm': { const m = state.modal; if (m && m.onConfirm) m.onConfirm(); break; }
+    case 'partner-add': case 'partner-remove': case 'partner-equal': case 'partner-discard': case 'partner-save': partnerAction(a, el); break;
+    case 'move': moveProduct(el.dataset.id, parseInt(el.dataset.dir, 10)); break;
+    case 'add-product': addProduct(); break;
+    case 'delete-product': deleteProduct(el.dataset.id); break;
+    case 'explain-browser':
+      state.modal = {
+        title: 'Abierta en el navegador',
+        html: '<p>Para la feria, añádela a la pantalla de inicio (Compartir → «Añadir a pantalla de inicio») y ábrela <strong>siempre desde ese icono</strong>.</p><p>Los datos guardados en Safari y en el icono son independientes.</p>',
+        confirmLabel: 'Entendido', noCancel: true,
+        onConfirm: () => { state.modal = null; render(); },
+      };
+      render();
+      break;
+  }
+}
+
+function onInput(e) {
+  const t = e.target;
+  if (t.id === 'dayNote' && state.dayForm) { state.dayForm.note = t.value; return; }
+  if (t.id === 'editionName') { if (state.modal) state.modal.editionName = t.value; return; }
+  if (t.id === 'editConcept' && state.expenseEdit) {
+    state.expenseEdit.concept = t.value;
+    const b = document.getElementById('editSave'); if (b) b.disabled = !editValid();
+    return;
+  }
+  if (t.id === 'expConcept') {
+    if (!state.expenseForm) state.expenseForm = newExpenseForm();
+    state.expenseForm.concept = t.value;
+    const b = document.getElementById('expSave'); if (b) b.disabled = !expenseFormValid();
+    return;
+  }
+  if (t.dataset.pform) {
+    if (!state.partnersForm) state.partnersForm = partnersFormFromSaved();
+    const row = state.partnersForm[parseInt(t.dataset.i, 10)];
+    if (row) { if (t.dataset.pform === 'name') row.name = t.value; else row.pctText = t.value; }
+    updatePartnersStatus();
+    return;
+  }
+  if (t.dataset.input === 'given' || t.dataset.input === 'tip') {
+    if (t.dataset.input === 'given') state.draft.cash.givenText = t.value;
+    else state.draft.cash.tipText = t.value;
+    state.draft.cash.forTotal = order().totalCents;
+    state.draft.notice = null;
+    saveDraft();
+    updateCashUI();
+  }
+}
+
+function onChange(e) {
+  const t = e.target;
+  if (t.dataset.field && t.dataset.id) {
+    updateProductField(t.dataset.id, t.dataset.field, t.type === 'checkbox' ? t.checked : t.value, t);
+  }
+}
+
+async function refreshStorageInfo() {
+  try {
+    state.salesCount = await db.countSales();
+    state.estimate = await db.storageEstimate();
+    if (state.view === 'settings') {
+      // repinta solo si no se está escribiendo en un campo
+      if (!document.activeElement || document.activeElement.tagName !== 'INPUT') render();
+    }
+  } catch (e) { /* sin datos */ }
+}
+
+// ---------- Arranque ----------
+// ---------- Negocios: elegir al abrir ----------
+function renderChooser() {
+  const be = state.bizEdit;
+  return `
+  ${window.__CAJA_PREVIEW ? `<div class="preview-bar">Vista previa · datos solo en este navegador</div>` : ''}
+  <div class="chooser">
+    <h1>¿Con qué negocio trabajas?</h1>
+    <p class="hint">Cada negocio guarda sus datos por separado: carta, ventas, socios, gastos y caja.</p>
+    <div class="biz-list">${state.businesses.map(b => `
+      <div class="biz">
+        <button class="biz-btn" data-action="open-biz" data-id="${b.id}"><span class="biz-name">${esc(b.name)}</span>${b.provisional ? '<span class="pending-tag">nombre provisional</span>' : ''}<span class="biz-go">Entrar ›</span></button>
+        <button class="link" data-action="biz-rename" data-id="${b.id}">✎ Renombrar</button>
+      </div>`).join('')}
+    </div>
+    <button class="btn" data-action="biz-add">+ Añadir negocio</button>
+  </div>
+  ${be ? `
+  <div class="overlay edit-layer"><div class="detail" role="dialog" aria-label="Nombre del negocio">
+    <div class="detail-head"><h2>${be.id ? 'Renombrar negocio' : 'Nuevo negocio'}</h2><button class="btn ghost" data-action="biz-cancel">Cancelar</button></div>
+    <label class="field"><span>Nombre</span><input id="bizName" type="text" value="${esc(be.name)}" maxlength="60"></label>
+    ${be.id ? '' : '<p class="hint">Empezará vacío: sin productos, sin ventas y con un solo socio al 100 % (se cambia en Ajustes).</p>'}
+    <button class="btn primary big full" data-action="biz-save">Guardar</button>
+  </div></div>` : ''}
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
+}
+
+function saveRegistry() { db.registrySet({ businesses: state.businesses }); }
+
+function resetBusinessState() {
+  Object.assign(state, {
+    ready: false, fatal: null, view: 'sell', products: [], draft: newDraft(), sheetOpen: false, saving: false, lastSale: null,
+    salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
+    exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
+    compEdit: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
+    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
+  });
+}
+
+async function openBusiness(id) {
+  const b = state.businesses.find(x => x.id === id); if (!b) return;
+  resetBusinessState();
+  state.business = b;
+  db.setDbName(b.dbName);
+  render();
+  if (CLOUD) {
+    try {
+      await loadCloud();
+      const user = await cloud.currentUser(b.id);
+      if (!user) { state.codeForm = { mode: b.claimed ? 'login' : 'create', text: '', first: null, error: null, busy: false }; render(); return; }
+      connectCloud(b);
+    } catch (err) { state.fatal = 'No se ha podido conectar con la nube: ' + err.message; render(); return; }
+  }
+  await loadBusiness();
+}
+function connectCloud(b) {
+  const store = cloud.openStore(b.id, {
+    onChange: () => scheduleRemoteRefresh(),
+    onError: msg => toast(msg, 'error'),
+  });
+  db.setRemote(store, cloud.SHARED_KEYS);
+}
+function disconnectCloud() {
+  const r = db.getRemote(); if (r) { try { r.close(); } catch { /* nada */ } }
+  db.setRemote(null);
+}
+
+// ---------- Código del negocio (nube) ----------
+function renderCodeScreen() {
+  const f = state.codeForm, b = state.business;
+  const creating = f.mode === 'create';
+  const title = creating ? (f.first === null ? 'Crea el código de este negocio' : 'Repite el código') : 'Código del negocio';
+  const dots = Array.from({ length: 6 }, (_, i) => `<span class="pin-dot ${i < f.text.length ? 'on' : ''}"></span>`).join('');
+  return `
+  <div class="chooser codescreen">
+    <button class="btn ghost" data-action="code-back">← Negocios</button>
+    <h1>${esc(b.name)}</h1>
+    <p class="big-q">${title}</p>
+    <p class="hint">${creating ? (f.first === null ? 'Elegid entre vosotros 6 cifras fáciles de recordar (no 123456 ni fechas). Solo quien tenga el código podrá ver y tocar los datos de este negocio.' : 'Escríbelo otra vez para comprobarlo.') : 'Escribe las 6 cifras. Solo se pide la primera vez en este aparato.'}</p>
+    <div class="pin-dots" aria-label="${f.text.length} de 6 cifras">${dots}</div>
+    ${f.error ? `<p class="warn-text">${esc(f.error)}</p>` : ''}
+    ${f.busy ? '<p class="hint">Comprobando…</p>' : ''}
+    <div class="keypad pinpad">
+      ${['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(k => `<button class="key" data-action="pin" data-k="${k}" ${f.busy ? 'disabled' : ''}>${k}</button>`).join('')}
+      <button class="key fn" data-action="pin" data-k="clear" ${f.busy ? 'disabled' : ''}>Borrar</button>
+      <button class="key" data-action="pin" data-k="0" ${f.busy ? 'disabled' : ''}>0</button>
+      <button class="key fn" data-action="pin" data-k="back" aria-label="Borrar último" ${f.busy ? 'disabled' : ''}>⌫</button>
+    </div>
+    ${!creating ? '' : '<p class="hint">Si este negocio ya tiene código en otro aparato, pulsa «Ya tiene código».</p><button class="link" data-action="code-mode" data-m="login">Ya tiene código</button>'}
+    ${creating ? '' : '<button class="link" data-action="code-mode" data-m="create">Es la primera vez: crear código</button>'}
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
+}
+async function pinKey(k) {
+  const f = state.codeForm; if (!f || f.busy) return;
+  if (k === 'clear') f.text = ''; else if (k === 'back') f.text = f.text.slice(0, -1);
+  else if (f.text.length < 6) f.text += k;
+  f.error = null;
+  render();
+  if (f.text.length < 6) return;
+  const b = state.business;
+  if (f.mode === 'create' && f.first === null) { f.first = f.text; f.text = ''; render(); return; }
+  if (f.mode === 'create' && f.text !== f.first) { f.first = null; f.text = ''; f.error = 'Los dos códigos no coinciden. Empieza otra vez.'; render(); return; }
+  f.busy = true; render();
+  const r = f.mode === 'create' ? await cloud.createCode(b.id, f.text, b.name) : await cloud.signIn(b.id, f.text);
+  if (!state.codeForm) return;
+  if (!r.ok) { f.busy = false; f.text = ''; if (f.mode === 'create') f.first = null; f.error = r.error; render(); return; }
+  b.claimed = true; saveRegistry();
+  state.codeForm = null;
+  connectCloud(b);
+  render();
+  await loadBusiness();
+  toast(f.mode === 'create' ? 'Código creado. Pásalo solo a quien tenga que entrar.' : 'Dentro. Este aparato ya no te lo volverá a pedir.');
+}
+
+function askLogout() {
+  const r = db.getRemote();
+  const pending = r && r.hasPending();
+  state.modal = {
+    title: 'Cerrar sesión en este aparato',
+    html: `<p>Este aparato dejará de ver «${esc(state.business.name)}» hasta que se vuelva a poner el código. Los datos no se borran: siguen en la nube.</p>
+      ${pending ? '<p class="warn-text">⚠ Aún hay cambios sin subir. Espera a tener conexión y a que ponga «En la nube» antes de cerrar sesión.</p>' : ''}`,
+    confirmLabel: 'Cerrar sesión', danger: true,
+    onConfirm: async () => { const id = state.business.id; state.modal = null; disconnectCloud(); await cloud.logout(id); switchBusiness(); },
+  };
+  render();
+}
+
+// ---------- Cambios que llegan de otros aparatos ----------
+let refreshTimer = null, renderPending = false;
+function scheduleRemoteRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(refreshFromRemote, 120);
+}
+function refreshFromRemote() {
+  const r = db.getRemote(); if (!r || !state.ready) return;
+  const v = k => r.kvGet(k);
+  if (Array.isArray(v('products'))) state.products = v('products');
+  if (Array.isArray(v('partners')) && v('partners').length) state.partners = v('partners');
+  state.expenses = v('expenses') || [];
+  state.days = v('days') || [];
+  if (v('edition')) state.edition = v('edition');
+  state.editions = v('editions') || [];
+  const pr = v('printing'); state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
+  const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled) };
+  if (!state.kitchen.enabled && state.view === 'kitchen') { state.view = 'sell'; state.kitchenOnly = false; }
+  state.sales = r.getAllSales(); state.salesLoaded = true; state.salesCount = state.sales.length;
+  kitchenNoteSeen();
+  safeRender();
+}
+/** Repinta salvo si alguien está escribiendo en un campo: entonces espera a que lo deje. */
+function safeRender() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && $app().contains(a)) { renderPending = true; return; }
+  render();
+}
+document.addEventListener('focusout', () => { if (renderPending) { renderPending = false; setTimeout(() => { const a = document.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { renderPending = true; return; } render(); }, 0); } });
+setInterval(() => { const r = db.getRemote(); if (r) { const p = r.hasPending(); if (p !== state.syncPending) { state.syncPending = p; updateNetChip(); } } }, 1500);
+
+function switchBusiness() {
+  state.business = null;
+  resetBusinessState();
+  disconnectCloud();
+  kitchenSeen = null; kitchenWatch();
+  render();
+}
+
+async function loadBusiness() {
+  const isFeria = state.business.id === 'feria';
+  try {
+    const [products, draft, count] = await Promise.all([db.kvGet('products'), db.kvGet('draft'), db.countSales()]);
+    state.products = Array.isArray(products) ? products : (isFeria ? initialProducts() : []);
+    if (isFeria) {
+      const catVer = (await db.kvGet('catalogVersion')) || (Array.isArray(products) ? 1 : CATALOG_VERSION);
+      if (catVer < CATALOG_VERSION) {
+        for (const add of CATALOG_ADDITIONS.filter(x => x.version > catVer)) {
+          for (const [pid, name] of add.products) {
+            if (!state.products.some(p => p.id === pid || p.name === name)) state.products.push({ id: pid, name, priceCents: null, costCents: null, visible: true });
+          }
+        }
+      }
+      if (!Array.isArray(products) || catVer < CATALOG_VERSION) await db.kvSet('products', state.products);
+      if (catVer !== CATALOG_VERSION) await db.kvSet('catalogVersion', CATALOG_VERSION);
+    } else if (!Array.isArray(products)) await db.kvSet('products', state.products);
+    if (draft && Array.isArray(draft.lines)) state.draft = { ...newDraft(), ...draft, cash: { ...emptyCash(), ...(draft.cash || {}) } };
+    state.salesCount = count;
+    state.edition = (await db.kvGet('edition')) || { name: (isFeria ? 'Feria ' : state.business.name + ' ') + new Date().getFullYear() };
+    const eds = await db.kvGet('editions'); state.editions = Array.isArray(eds) ? eds : [];
+    const expenses = await db.kvGet('expenses');
+    state.expenses = Array.isArray(expenses) ? expenses : [];
+    state.me = (await db.kvGet('me')) || null;
+    const pr = await db.kvGet('printing');
+    state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
+    const kc = await db.kvGet('kitchen');
+    state.kitchen = { enabled: !!(kc && kc.enabled) };
+    state.kitchenOnly = state.kitchen.enabled && localGet('caja-cocina-' + state.business.id) === '1';
+    if (state.kitchenOnly) state.view = 'kitchen';
+    const days = await db.kvGet('days');
+    state.days = Array.isArray(days) ? days : [];
+    const partners = await db.kvGet('partners');
+    state.partners = Array.isArray(partners) && partners.length ? partners : (isFeria ? defaultPartners() : [{ id: 's1', name: 'Socio 1', pctBp: 10000 }]);
+    let renamed = false;
+    if (isFeria) {
+      // Cambia los nombres genéricos antiguos («Socio 1»…) por los reales, sin tocar nombres ya escritos.
+      state.partners.forEach(p => { const m = /^Socio ([1-5])$/.exec(p.name); if (m && p.id === 's' + m[1]) { p.name = PARTNER_NAMES[+m[1] - 1]; renamed = true; } });
+      // Si los porcentajes siguen siendo los iniciales (20 % cada uno), aplica los acordados.
+      if (state.partners.length === 5 && state.partners.every((p, i) => p.id === 's' + (i + 1) && p.name === PARTNER_NAMES[i] && p.pctBp === 2000)) {
+        state.partners.forEach((p, i) => { p.pctBp = PARTNER_PCTS[i]; }); renamed = true;
+      }
+    }
+    if (!Array.isArray(partners) || renamed) await db.kvSet('partners', state.partners);
+    if (isFeria && window.__CAJA_PREVIEW && !(await db.kvGet('demoPricesApplied'))) {
+      state.products.forEach(p => { if (p.priceCents === null && DEMO_PRICES[p.name] !== undefined) p.priceCents = DEMO_PRICES[p.name]; });
+      await db.kvSet('products', state.products);
+      await db.kvSet('demoPricesApplied', true);
+    }
+    state.ready = true;
+    if (state.view === 'kitchen') { loadSales(); kitchenWatch(); }
+  } catch (err) {
+    state.fatal = 'No se puede acceder al almacenamiento del dispositivo: ' + err.message;
+  }
+  render();
+  if (state.ready && state.draft.lines.length) toast('Se ha recuperado el pedido que estaba en curso.');
+  state.persisted = await db.requestPersistence();
+  if (state.ready && state.printing.enabled) { try { if (await printer.reconnect()) render(); } catch { /* sin impresora */ } }
+}
+
+async function start() {
+  const reg = db.registryGet();
+  state.businesses = reg && Array.isArray(reg.businesses) && reg.businesses.length ? reg.businesses : DEFAULT_BUSINESSES();
+  if (!reg) saveRegistry();
+  render();
+  if (CLOUD) {
+    try {
+      await loadCloud();
+      cloud.watchDirectory(list => {
+        // Los negocios con código (de la nube) mandan sobre los nombres guardados en este aparato
+        for (const d of list) {
+          const b = state.businesses.find(x => x.id === d.id);
+          if (b) { if (d.name) b.name = d.name; b.claimed = !!d.claimed; delete b.provisional; }
+          else state.businesses.push({ id: d.id, name: d.name || d.id, dbName: 'caja-' + d.id, claimed: !!d.claimed });
+        }
+        saveRegistry();
+        if (!state.business) render();
+      }, err => console.warn('Directorio', err));
+    } catch (err) { console.warn('Nube no disponible', err); }
+  }
+}
+
+document.addEventListener('click', onClick);
+// En ordenador también se puede escribir el efectivo con el teclado físico.
+document.addEventListener('keydown', e => {
+  const dayEntry = state.dayForm && (state.dayForm.mode === 'open' || state.dayForm.mode === 'close');
+  if (state.modal || state.lastSale) return;
+  if (onExpenses() || state.expenseEdit || state.linePrice) {
+    if (e.target && e.target.tagName === 'INPUT') return;
+    if (/^\d$/.test(e.key)) cashKey(e.key);
+    else if (e.key === ',' || e.key === '.') cashKey(',');
+    else if (e.key === 'Backspace') { e.preventDefault(); cashKey('back'); }
+    return;
+  }
+  if (state.view !== 'sell') return;
+  if (!dayEntry && (state.draft.screen !== 'checkout' || state.draft.method !== 'cash')) return;
+  if (e.target && e.target.tagName === 'INPUT') return;
+  if (/^\d$/.test(e.key)) cashKey(e.key);
+  else if (e.key === ',' || e.key === '.') cashKey(',');
+  else if (e.key === 'Backspace') { e.preventDefault(); cashKey('back'); }
+  else if (e.key === 'Enter') { const b = document.getElementById(dayEntry ? 'dayConfirm' : 'confirmBtn'); if (b && !b.disabled) b.click(); }
+});
+document.addEventListener('input', onInput);
+document.addEventListener('change', onChange);
+function updateNetChip() {
+  const chip = document.getElementById('netChip');
+  if (!chip) return;
+  const online = navigator.onLine;
+  chip.className = 'chip ' + (online ? (state.syncPending ? 'warn' : 'ok') : 'off');
+  chip.textContent = netChipText();
+}
+function netChipText() {
+  const online = navigator.onLine;
+  if (!db.getRemote()) return online ? 'Con conexión' : '⚠ Sin conexión';
+  if (!online) return '⚠ Sin conexión · se guarda aquí';
+  return state.syncPending ? 'Subiendo…' : '☁ En la nube';
+}
+window.addEventListener('online', updateNetChip);
+window.addEventListener('offline', updateNetChip);
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('./sw.js').catch(err => console.warn('Service worker no registrado', err));
+}
+
+// Exposición mínima para pruebas automáticas
+window.__caja = { state, APP_VERSION };
+
+start();
