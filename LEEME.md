@@ -1,17 +1,16 @@
-# Caja Feria Sant Boi
+# Caja de feria (nombre pendiente) · etapa 2
 
-Aplicación de cobros (TPV) para el puesto de la feria de Sant Boi.
+App de cobro que funciona sin conexión en iPhone y iPad. Los datos se guardan solo en el dispositivo.
 
-- Se abre desde el navegador: https://nathangonzalezcruz-ui.github.io/caja-feria-santboi/
-- Cada negocio tiene su propio código de 6 cifras. Solo se pide la primera vez en cada aparato.
-- Los datos (carta, ventas, gastos, caja diaria, reparto) se guardan en Firebase (proyecto `caja-feria-santboi`)
-  y se ven en todos los aparatos con el código. Sin cobertura, se guardan en el aparato y se suben al volver la conexión.
-- Impresora de tickets: Chrome en tablet Android con la impresora conectada por USB (Ajustes → Tickets y cocina).
+## Publicar en GitHub Pages (gratis)
+1. En github.com: **New repository** → nombre, por ejemplo `caja-feria` → **Public** → *Create repository*.
+2. Pulsa **uploading an existing file**. Arrastra **el contenido** de esta carpeta (index.html, sw.js, manifest.webmanifest y las carpetas css, js e icons), no la carpeta entera → *Commit changes*.
+3. **Settings → Pages → Branch: main / (root) → Save**. Al cabo de 1 o 2 minutos aparece la dirección: `https://TU-USUARIO.github.io/caja-feria/`.
 
-## Archivos
+## Instalar en el iPad o iPhone
+1. Abre esa dirección en **Safari** con conexión.
+2. Pulsa **Compartir** → **Añadir a pantalla de inicio** → **Añadir**.
+3. Abre la app **siempre desde el icono**. Los datos de Safari y los del icono están separados.
 
-- `index.html`, `css/`, `js/`: la app (sin herramientas de compilación).
-- `js/cloud.js`: conexión con Firebase. `js/firebase-config.js`: identificador público del proyecto.
-- `vendor/firebase/`: librerías de Firebase (versión 13.4.0) incluidas para que funcione sin depender de otras webs.
-- `firestore.rules`: reglas de seguridad publicadas en Firebase (cada negocio solo ve lo suyo).
-- `sw.js`: guarda la app en el aparato para que abra sin conexión.
+## Actualizar a una versión nueva
+Sube los archivos nuevos, sustituyendo los anteriores. Con conexión, cierra la app y ábrela dos veces desde el icono.

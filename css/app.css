@@ -585,3 +585,16 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 .pin-dot.on { background: var(--ink); }
 .pinpad { max-width: 320px; margin: 0 auto 12px; }
 .chip.warn { background: #fff4d6; color: #7a5200; }
+
+/* Ordenar arrastrando */
+.drag-handle { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 8px; font-size: 22px; color: var(--muted); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.drag-handle:active { cursor: grabbing; background: var(--bg); }
+.prod-row.dragging, .prod.dragging { opacity: .55; outline: 2px dashed var(--ink); outline-offset: 2px; }
+.grid.sorting .prod.sortable { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; position: relative; border-style: dashed; animation: wiggle .35s ease-in-out infinite alternate; }
+.grid.sorting .prod.sortable.dragging { animation: none; }
+.drag-dots { position: absolute; top: 4px; right: 8px; font-size: 18px; color: var(--muted); }
+.sort-banner { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 12px; background: #fff4d6; color: #5c3c00; font-weight: 700; }
+.skip-open { margin-top: 8px; }
+@keyframes wiggle { from { transform: rotate(-0.6deg); } to { transform: rotate(0.6deg); } }
+@media (prefers-reduced-motion: reduce) { .grid.sorting .prod.sortable { animation: none; } }
+.sort-banner .btn { white-space: nowrap; flex: 0 0 auto; } .daybar .btn { white-space: nowrap; }

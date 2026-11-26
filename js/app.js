@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.20.0 · nube';
+export const APP_VERSION = '0.21.0 · ordenar arrastrando';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -323,6 +323,70 @@ async function confirmSale() {
   } finally {
     state.saving = false;
   }
+}
+
+// ---------- Ordenar productos arrastrando (carta y botones de vender) ----------
+let drag = null;
+function scrollParentOf(el) {
+  for (let n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+    const st = getComputedStyle(n);
+    if (/(auto|scroll)/.test(st.overflowY) && n.scrollHeight > n.clientHeight) return n;
+  }
+  return null;
+}
+document.addEventListener('pointerdown', e => {
+  const h = e.target.closest('[data-drag]');
+  if (!h || e.button > 0) return;
+  const item = h.closest('[data-sort-id]'), list = item && item.closest('[data-sort-list]');
+  if (!item || !list) return;
+  e.preventDefault();
+  drag = { item, list, kind: list.dataset.sortList, x: e.clientX, y: e.clientY, moved: false, scroller: scrollParentOf(list), pid: e.pointerId };
+  item.classList.add('dragging');
+  try { h.setPointerCapture(e.pointerId); } catch { /* nada */ }
+  drag.timer = setInterval(() => {               // desplazar la página si se arrastra cerca del borde
+    if (!drag) return;
+    const H = window.innerHeight, dy = drag.y < 90 ? -14 : drag.y > H - 90 ? 14 : 0;
+    if (!dy) return;
+    if (drag.scroller) drag.scroller.scrollTop += dy; else window.scrollBy(0, dy);
+    dragMoveTo(drag.x, drag.y);
+  }, 30);
+});
+function dragMoveTo(x, y) {
+  const { item, list } = drag;
+  const under = document.elementFromPoint(x, y);
+  const target = under && under.closest('[data-sort-id]');
+  if (!target || target === item || target.parentElement !== list) return;
+  const items = [...list.querySelectorAll(':scope > [data-sort-id]')];
+  const from = items.indexOf(item), to = items.indexOf(target);
+  list.insertBefore(item, from < to ? target.nextSibling : target);
+  drag.moved = true;
+}
+document.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.pid) return;
+  e.preventDefault();
+  drag.x = e.clientX; drag.y = e.clientY;
+  dragMoveTo(e.clientX, e.clientY);
+}, { passive: false });
+function endDrag() {
+  if (!drag) return;
+  const { item, list, moved, timer } = drag;
+  clearInterval(timer);
+  item.classList.remove('dragging');
+  drag = null;
+  if (!moved) return;
+  const ids = [...list.querySelectorAll(':scope > [data-sort-id]')].map(x => x.dataset.sortId);
+  applyOrder(ids);
+}
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
+/** Aplica el orden nuevo. Si solo se ordenaron los visibles, los ocultos se quedan en su sitio. */
+function applyOrder(ids) {
+  const moved = new Set(ids);
+  const byId = new Map(state.products.map(p => [p.id, p]));
+  const queue = ids.map(id => byId.get(id)).filter(Boolean);
+  state.products = state.products.map(p => (moved.has(p.id) ? queue.shift() : p));
+  saveProducts();
+  render();
 }
 
 // ---------- Tickets (solo si el negocio imprime) ----------
@@ -773,9 +837,15 @@ function renderSell() {
   }
   const qtyById = new Map(state.draft.lines.map(l => [l.productId, l.qty]));
   const visible = state.products.filter(p => p.visible);
+  const sorting = state.sortingGrid;
   const buttons = visible.map(p => {
     const pending = p.priceCents === null;
     const q = qtyById.get(p.id);
+    if (sorting) return `<div class="prod sortable ${pending ? 'pending' : ''}" data-drag="grid" data-sort-id="${p.id}">
+      <span class="drag-dots" aria-hidden="true">⠿</span>
+      <span class="pname">${esc(p.name)}</span>
+      <span class="pprice">${pending ? 'Precio pendiente' : formatEuros(p.priceCents)}</span>
+    </div>`;
     return `<button class="prod ${pending ? 'pending' : ''}" data-action="add" data-id="${p.id}" ${pending ? 'aria-disabled="true"' : ''}>
       ${q ? `<span class="badge">${q}</span>` : ''}
       <span class="pname">${esc(p.name)}</span>
@@ -785,7 +855,10 @@ function renderSell() {
   return `
   ${renderDayBar()}
   <div class="sell ${state.sheetOpen ? 'sheet-open' : ''}">
-    <section class="grid" aria-label="Productos">${buttons || '<p class="empty">No hay productos visibles. Añádelos en Ajustes.</p>'}</section>
+    <section class="grid ${sorting ? 'sorting' : ''}" aria-label="Productos" data-sort-list="grid">
+      ${sorting ? '<div class="sort-banner"><span>✋ Arrastra los productos para cambiar el orden</span><button class="btn small primary" data-action="sort-grid" data-on="0">Hecho</button></div>' : ''}
+      ${buttons || '<p class="empty">No hay productos visibles. Añádelos en Ajustes.</p>'}
+    </section>
     <aside class="order" aria-label="Pedido actual">
       <div class="order-head">
         <h2>Pedido</h2>
@@ -1035,9 +1108,10 @@ function renderSettings() {
 function renderCartaCard() {
   const flags = state.printing.enabled || state.kitchen.enabled;
   const rows = state.products.map((p, i) => `
-    <div class="prod-row" data-id="${p.id}">
+    <div class="prod-row" data-id="${p.id}" data-sort-id="${p.id}">
       <div class="pr-top">
         <div class="move">
+          <span class="drag-handle" data-drag="carta" title="Arrastra para mover" aria-label="Arrastrar ${esc(p.name)}">⠿</span>
           <button class="qbtn" data-action="move" data-id="${p.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''} aria-label="Subir">▲</button>
           <button class="qbtn" data-action="move" data-id="${p.id}" data-dir="1" ${i === state.products.length - 1 ? 'disabled' : ''} aria-label="Bajar">▼</button>
         </div>
@@ -1067,7 +1141,8 @@ function renderCartaCard() {
         <span class="tag">${missingCost ? `${missingCost} sin coste` : '✓ Todos con coste'}</span>
         <span class="tag">${state.products.length} productos</span>
       </p>
-      <div class="prod-list">${rows}</div>
+      <p class="hint">Arrastra ⠿ para cambiar el orden (es el orden de los botones al vender).</p>
+      <div class="prod-list" data-sort-list="carta">${rows}</div>
       <button class="btn full" data-action="add-product">+ Añadir producto</button>
     </section>`;
 }
@@ -1126,7 +1201,8 @@ function renderDayBar() {
   const d = currentDay();
   return `
   <div class="daybar">
-    <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} · caja inicial <strong>${formatEuros(d.openingCents)}</strong></span>
+    <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} · caja inicial <strong>${openingLabel(d)}</strong></span>
+    ${state.sortingGrid ? '' : '<button class="btn small" data-action="sort-grid" data-on="1">↕ Ordenar</button>'}
     <button class="btn small dark" data-action="day-close-start">Finalizar día</button>
   </div>`;
 }
@@ -1146,20 +1222,23 @@ function renderOpenDay() {
         <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
       ${renderKeypad()}
       <button id="dayConfirm" class="btn primary big full" data-action="day-open" ${parseEuros(f.text) === null ? 'disabled' : ''}>Empezar día${parseEuros(f.text) !== null ? ' con ' + formatEuros(parseEuros(f.text)) : ''}</button>
+      <button class="btn full skip-open" data-action="day-open-skip">Empezar sin contar la caja</button>
+      <p class="hint">Si empezáis sin contarla, la caja inicial cuenta como 0 € y al hacer caja al final se comparará solo con lo vendido en efectivo.</p>
     </div>
   </div>`;
 }
 
-async function openDay() {
-  const f = state.dayForm;
-  const cents = f ? parseEuros(f.text) : null;
+function openingLabel(d) { return d.openingSkipped ? 'sin contar' : formatEuros(d.openingCents); }
+async function openDay(skip = false) {
+  const f = state.dayForm || (state.dayForm = { mode: 'open', text: '' });
+  const cents = skip ? 0 : parseEuros(f.text);
   if (cents === null) { toast('Indica cuánto dinero hay en la caja (puede ser 0).', 'error'); return; }
   if (currentDay()) { state.dayForm = null; render(); return; }       // ya abierta: no duplicar
   if (f.saving) return;
   f.saving = true;
-  const day = { id: 'd-' + uuid(), openedAt: new Date().toISOString(), openingCents: cents, closedAt: null };
+  const day = { id: 'd-' + uuid(), openedAt: new Date().toISOString(), openingCents: cents, closedAt: null, ...(skip ? { openingSkipped: true } : {}) };
   state.days.push(day);
-  try { await saveDays(); state.dayForm = null; toast(`Día empezado con ${formatEuros(cents)} en caja.`); }
+  try { await saveDays(); state.dayForm = null; toast(skip ? 'Día empezado sin contar la caja.' : `Día empezado con ${formatEuros(cents)} en caja.`); }
   catch (err) { state.days = state.days.filter(d => d !== day); f.saving = false; showError('No se ha podido empezar el día: ' + err.message); }
   render();
 }
@@ -1212,7 +1291,7 @@ function renderCloseDay() {
       <div class="detail-head"><h2>Finalizar día · hacer caja</h2><button class="btn ghost" data-action="day-close-cancel">← Volver</button></div>
       <p class="muted">Jornada abierta ${esc(fullLabel(d.openedAt))}</p>
       <dl class="cash-sum">
-        <div><dt>Caja al empezar</dt><dd>${formatEuros(d.openingCents)}</dd></div>
+        <div><dt>Caja al empezar</dt><dd>${d.openingSkipped ? 'Sin contar (cuenta como 0 €)' : formatEuros(d.openingCents)}</dd></div>
         <div><dt>Ventas en efectivo (${sm.cashCount})</dt><dd>${formatEuros(sm.cashSalesCents)}</dd></div>
         <div><dt>Propinas en efectivo</dt><dd>${formatEuros(sm.cashTipsCents)}</dd></div>
         ${sm.cashOutCents ? `<div><dt>Gastos pagados con la caja</dt><dd>− ${formatEuros(sm.cashOutCents)}</dd></div>` : ''}
@@ -1280,11 +1359,11 @@ function renderDaysHistory() {
   <section class="day">
     <h3 class="day-head">Cierres de caja</h3>
     <ul class="sales">
-      ${open ? `<li class="close-row open"><span><strong>Jornada abierta</strong> desde ${esc(fullLabel(open.openedAt))}</span><span>Caja inicial ${formatEuros(open.openingCents)}</span></li>` : ''}
+      ${open ? `<li class="close-row open"><span><strong>Jornada abierta</strong> desde ${esc(fullLabel(open.openedAt))}</span><span>Caja inicial ${openingLabel(open)}</span></li>` : ''}
       ${closed.map(d => `
       <li class="close-row">
         <span><strong>${esc(dayLabel(dayKey(d.openedAt)))}</strong> · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</span>
-        <span>Inicial ${formatEuros(d.openingCents)} · esperado ${formatEuros(d.expectedCents)} · contado ${formatEuros(d.countedCents)}</span>
+        <span>Inicial ${openingLabel(d)} · esperado ${formatEuros(d.expectedCents)} · contado ${formatEuros(d.countedCents)}</span>
         <span>${diffText(d.diffCents)}${d.note ? ` · ${esc(d.note)}` : ''}</span>
       </li>`).join('')}
     </ul>
@@ -2320,6 +2399,8 @@ async function onClick(e) {
       break;
     }
     case 'pin': pinKey(el.dataset.k); break;
+    case 'sort-grid': state.sortingGrid = el.dataset.on === '1'; render(); break;
+    case 'day-open-skip': openDay(true); break;
     case 'code-back': state.codeForm = null; switchBusiness(); break;
     case 'code-mode': state.codeForm = { mode: el.dataset.m, text: '', first: null, error: null, busy: false }; render(); break;
     case 'biz-logout': askLogout(); break;
@@ -2479,7 +2560,7 @@ function resetBusinessState() {
     salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
     exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
     compEdit: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
-    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
+    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
   });
 }
 
