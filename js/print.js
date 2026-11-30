@@ -77,14 +77,18 @@ export function buildTicket(sale, { title, width = getPrefs().width, plain = get
   add(cmd.init); if (!plain) add(cmd.codepage);
   add(cmd.align(1));
   if (fiscal) {
-    add(cmd.bold(true)); add(cmd.size(1, 2)); text((fiscal.tradeName || fiscal.name).toUpperCase() + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+    // Nombre del restaurante como título: letra doble de ancho y alto (más grande si cabe en una línea)
+    const head = (fiscal.tradeName || fiscal.name).toUpperCase();
+    const big = head.length <= Math.floor(LINE / 3) ? 3 : 2;
+    add(cmd.bold(true)); add(cmd.size(big, big)); text(head + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+    add(cmd.feed(1));
     if (fiscal.tradeName) text(fiscal.name + '\n');
     text('NIF: ' + fiscal.nif + '\n');
     if (fiscal.address) text(fiscal.address + '\n');
     add(cmd.align(0)); text('-'.repeat(LINE) + '\n'); add(cmd.align(1));
     add(cmd.bold(true)); text(sale.invoiceNo ? 'FACTURA SIMPLIFICADA\n' + 'N.\u00ba ' + sale.invoiceNo + '\n' : 'JUSTIFICANTE DE PEDIDO\n'); add(cmd.bold(false));
   } else {
-    add(cmd.bold(true)); text((title || '').toUpperCase() + '\n'); add(cmd.bold(false));
+    add(cmd.bold(true)); add(cmd.size(2, 2)); text((title || '').toUpperCase() + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
     text('Justificante de pedido\n');
   }
   text(madrid(sale.createdAt) + '\n');
