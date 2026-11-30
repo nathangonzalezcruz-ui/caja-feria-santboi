@@ -69,13 +69,24 @@ const pad2 = (left, right, width) => {
 const madrid = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
 /** Construye los bytes del ticket de una venta. */
-export function buildTicket(sale, { title, width = getPrefs().width, plain = getPrefs().plain } = {}) {
+export function buildTicket(sale, { title, width = getPrefs().width, plain = getPrefs().plain, fiscal = sale.fiscal || null } = {}) {
   const LINE = lineWidth(width);
   const b = [];
   const add = arr => { for (const x of arr) b.push(x); };
   const text = t => add(encode(t, plain));
   add(cmd.init); if (!plain) add(cmd.codepage);
-  add(cmd.align(1)); add(cmd.bold(true)); text((title || '').toUpperCase() + '\n'); add(cmd.bold(false));
+  add(cmd.align(1));
+  if (fiscal) {
+    add(cmd.bold(true)); add(cmd.size(1, 2)); text((fiscal.tradeName || fiscal.name).toUpperCase() + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+    if (fiscal.tradeName) text(fiscal.name + '\n');
+    text('NIF: ' + fiscal.nif + '\n');
+    if (fiscal.address) text(fiscal.address + '\n');
+    add(cmd.align(0)); text('-'.repeat(LINE) + '\n'); add(cmd.align(1));
+    add(cmd.bold(true)); text(sale.invoiceNo ? 'FACTURA SIMPLIFICADA\n' + 'N.\u00ba ' + sale.invoiceNo + '\n' : 'JUSTIFICANTE DE PEDIDO\n'); add(cmd.bold(false));
+  } else {
+    add(cmd.bold(true)); text((title || '').toUpperCase() + '\n'); add(cmd.bold(false));
+    text('Justificante de pedido\n');
+  }
   text(madrid(sale.createdAt) + '\n');
   add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
   if (sale.orderNo) {
@@ -91,6 +102,13 @@ export function buildTicket(sale, { title, width = getPrefs().width, plain = get
   }
   text('-'.repeat(LINE) + '\n');
   add(cmd.bold(true)); add(cmd.size(1, 2)); text(pad2('TOTAL', money(sale.totalCents), LINE) + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+  if (fiscal && Number.isInteger(fiscal.vatBp)) {
+    const base = Math.round(sale.totalCents * 10000 / (10000 + fiscal.vatBp));
+    const pct = (fiscal.vatBp / 100).toLocaleString('es-ES');
+    text(`IVA incluido (${pct} %)\n`);
+    text(pad2(`Base imponible`, money(base), LINE) + '\n');
+    text(pad2(`Cuota IVA ${pct} %`, money(sale.totalCents - base), LINE) + '\n');
+  }
   const meth = sale.method === 'split' ? `Pagado entre ${sale.payments.length}` : sale.method === 'card' ? 'Pagado con tarjeta' : 'Pagado en efectivo';
   text(meth + '\n');
   add(cmd.align(1)); text('\n¡Gracias!\n');

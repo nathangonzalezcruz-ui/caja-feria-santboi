@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.22.1 · solo imprime el aparato con impresora';
+export const APP_VERSION = '0.23.0 · factura simplificada';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -271,11 +271,14 @@ async function confirmSale() {
   let seq = null;
   try { seq = await db.kvGet('orderSeq'); } catch { seq = null; }
   const orderNo = (seq && seq.day === today ? seq.n : 0) + 1;
+  const invoice = fiscalReady() ? await nextInvoice(nowIso) : null;
 
   const sale = {
     id: state.draft.saleId || uuid(),
     createdAt: nowIso,
     orderNo,
+    ...(invoice ? { invoiceNo: invoice.no, invoiceYear: invoice.year, invoiceSeq: invoice.n,
+      fiscal: { name: state.fiscal.name, nif: state.fiscal.nif, address: state.fiscal.address || '', tradeName: state.fiscal.tradeName || '', vatBp: state.fiscal.vatBp } } : {}),
     items: o.lines.map(l => ({
       productId: l.productId, name: l.name, qty: l.qty,
       unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents,
@@ -308,6 +311,7 @@ async function confirmSale() {
     const empty = newDraft();
     const { duplicate } = await db.saveSaleAndClearDraft(sale, empty);
     if (!duplicate) { try { await db.kvSet('orderSeq', { day: today, n: orderNo }); } catch { /* no bloquea la venta */ } }
+    if (!duplicate && invoice) { try { await db.kvSet('invoiceSeq', { year: invoice.year, n: invoice.n }); } catch { /* no bloquea la venta */ } }
     state.draft = empty;
     state.lastSale = sale;
     state.printStatus = null;
@@ -422,7 +426,7 @@ async function printSale(sale, auto) {
   state.printStatus = { saleId: sale.id, kind: 'printing' };
   render();
   try {
-    await printer.send(printer.buildTicket(sale, { title: state.business.name }));
+    await printer.send(printer.buildTicket(sale, { title: state.business.name, fiscal: sale.fiscal || null }));
     state.printStatus = { saleId: sale.id, kind: 'ok' };
     if (!auto) toast(`Ticket del pedido ${sale.orderNo ?? ''} impreso.`);
   } catch (err) {
@@ -503,6 +507,75 @@ function renderPrintCard() {
       ${pf.conn === 'bt' && printer.serialSupported() ? '<p class="hint">¿No sale tu impresora en la lista? Algunas solo tienen Bluetooth «clásico»: <button class="link" data-action="print-connect" data-mode="serial">probar con Bluetooth clásico</button> (antes empareja la impresora en los ajustes de Bluetooth de Android; el código suele ser 0000 o 1234).</p>' : ''}
       ${pf.conn === 'bt' ? '<p class="hint">Si se apaga la impresora o se recarga la app, puede que tengas que pulsar «Conectar impresora» otra vez.</p>' : ''}`}` : ''}
     </section>`;
+}
+
+// ---------- Datos fiscales (factura simplificada) ----------
+function fiscalReady() {
+  const f = state.fiscal;
+  return !!(f && f.enabled && f.name && f.nif && Number.isInteger(f.vatBp));
+}
+/** Número de factura correlativo por año (F2026-000001…). No se reinicia al cambiar de día ni al finalizar la feria. */
+async function nextInvoice(nowIso) {
+  const year = dayKey(nowIso).slice(0, 4);
+  let n = 0;
+  try { const k = await db.kvGet('invoiceSeq'); if (k && k.year === year) n = k.n || 0; } catch { /* nada */ }
+  try { for (const x of await db.getAllSales()) if (x.invoiceYear === year && x.invoiceSeq > n) n = x.invoiceSeq; } catch { /* nada */ }
+  n += 1;
+  const series = (state.fiscal.series || 'F').toUpperCase();
+  return { year, n, no: `${series}${year}-${String(n).padStart(6, '0')}` };
+}
+function renderFiscalCard() {
+  const f = state.fiscal || {};
+  const ff = state.fiscalForm;
+  const ready = fiscalReady();
+  if (ff) {
+    const inp = (k, label, ph = '', mode = 'text') => `<label class="fld"><span>${label}</span><input type="text" ${mode !== 'text' ? `inputmode="${mode}"` : ''} id="fis_${k}" value="${esc(ff[k] ?? '')}" placeholder="${esc(ph)}"></label>`;
+    return `
+    <section class="card fiscal-card">
+      <h2>🧾 Datos fiscales del ticket</h2>
+      <p class="hint">Salen en cada ticket (factura simplificada). Se guardan en la nube, protegidos con el código del negocio.</p>
+      ${inp('tradeName', 'Nombre comercial (opcional)', 'Ej.: el nombre del puesto')}
+      ${inp('name', 'Nombre y apellidos o razón social *')}
+      ${inp('nif', 'NIF *')}
+      ${inp('address', 'Dirección (opcional)')}
+      ${inp('vat', 'IVA aplicado (%) *', 'Ej.: 10', 'decimal')}
+      <p class="hint">El IVA que corresponde lo confirma vuestro gestor (en comida y bebida para consumir suele ser el 10 %). Los precios de la carta se entienden con IVA incluido.</p>
+      <div class="btn-row"><button class="btn" data-action="fiscal-cancel">Cancelar</button><button class="btn primary" data-action="fiscal-save">Guardar</button></div>
+    </section>`;
+  }
+  return `
+    <section class="card fiscal-card">
+      <h2>🧾 Factura simplificada</h2>
+      <p class="hint">Si estáis dados de alta, el ticket del cliente tiene que ser una factura simplificada: con número de factura correlativo, nombre y NIF, IVA incluido y total.</p>
+      <div class="seg two">
+        <button class="seg-btn ${f.enabled ? 'sel' : ''}" data-action="fiscal-enable" data-on="1">Sí, emitir factura</button>
+        <button class="seg-btn ${!f.enabled ? 'sel' : ''}" data-action="fiscal-enable" data-on="0">No (justificante)</button>
+      </div>
+      ${f.enabled ? `
+        ${f.name ? `<ul class="facts">
+          ${f.tradeName ? `<li><strong>${esc(f.tradeName)}</strong></li>` : ''}
+          <li>${esc(f.name)} · NIF ${esc(f.nif || '—')}</li>
+          ${f.address ? `<li>${esc(f.address)}</li>` : ''}
+          <li>IVA ${Number.isInteger(f.vatBp) ? (f.vatBp / 100).toLocaleString('es-ES') + ' % incluido' : '<strong>sin indicar</strong>'}</li>
+        </ul>` : ''}
+        ${ready ? '<p class="hint">✓ Cada venta lleva su número de factura (F' + new Date().getFullYear() + '-000001, 000002…). No se repite ni vuelve a empezar.</p>' : '<p class="warn-text">⚠ Faltan datos: hasta que estén nombre, NIF e IVA, las ventas no llevan número de factura.</p>'}
+        <button class="btn full" data-action="fiscal-edit">${f.name ? 'Cambiar datos fiscales' : 'Poner datos fiscales'}</button>` : '<p class="hint">El papel se imprime como «Justificante de pedido».</p>'}
+    </section>`;
+}
+async function saveFiscal(patch) {
+  state.fiscal = { ...(state.fiscal || {}), ...patch };
+  await db.kvSet('fiscal', state.fiscal);
+  render();
+}
+function submitFiscal() {
+  const g = k => (document.getElementById('fis_' + k) || {}).value?.trim() || '';
+  const vatTxt = g('vat').replace('%', '').replace(',', '.');
+  const vat = vatTxt === '' ? null : Number(vatTxt);
+  if (!g('name') || !g('nif')) { toast('Faltan el nombre y el NIF.', 'error'); return; }
+  if (vat === null || !Number.isFinite(vat) || vat < 0 || vat > 30) { toast('Indica el IVA en %, por ejemplo 10.', 'error'); return; }
+  state.fiscalForm = null;
+  saveFiscal({ enabled: true, tradeName: g('tradeName'), name: g('name'), nif: g('nif').toUpperCase().replace(/\s+/g, ''), address: g('address'), vatBp: Math.round(vat * 100) });
+  toast('Datos fiscales guardados.');
 }
 
 // ---------- Pantalla de cocina ----------
@@ -1110,10 +1183,10 @@ function renderSettings() {
   const sec = SETTINGS_SECTIONS.some(([k]) => k === state.setSec) ? state.setSec : 'carta';
   // (solo para las pruebas automáticas: ?all-sections muestra todas las secciones a la vez)
   const all = /all-sections/.test(location.search);
-  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderDataCard()
+  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderFiscalCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderDataCard()
     : sec === 'gastos' ? renderExpenses()
     : sec === 'socios' ? renderPartnersCard()
-    : sec === 'tickets' ? renderPrintCard() + renderKitchenCard()
+    : sec === 'tickets' ? renderPrintCard() + renderFiscalCard() + renderKitchenCard()
     : sec === 'feria' ? renderExcelCard() + renderEditionCard()
     : sec === 'datos' ? renderDataCard()
     : renderCartaCard();
@@ -2270,7 +2343,7 @@ function renderSaleDetail() {
   <div class="overlay">
     <div class="detail" role="dialog" aria-label="Detalle de la venta">
       <div class="detail-head">
-        <h2>${s.orderNo ? `Pedido ${s.orderNo}` : `Venta ${shortId(s.id)}`}</h2>
+        <h2>${s.orderNo ? `Pedido ${s.orderNo}` : `Venta ${shortId(s.id)}`}${s.invoiceNo ? ` <small class="inv-no">Factura ${esc(s.invoiceNo)}</small>` : ''}</h2>
         <button class="btn ghost" data-action="close-sale">Cerrar ✕</button>
       </div>
       ${isVoid ? `<p class="void-banner">ANULADA el ${esc(fullLabel(s.voidedAt))}${s.voidReason ? `<br>Motivo: ${esc(s.voidReason)}` : ''}<br>No cuenta en totales ni estadísticas.</p>` : '<p class="ok-banner">Venta válida</p>'}
@@ -2393,6 +2466,10 @@ async function onClick(e) {
     case 'print-enable': setPrinting(el.dataset.on === '1'); break;
     case 'print-connect': connectPrinter(el.dataset.mode); break;
     case 'print-pref-conn': printer.setPrefs({ conn: el.dataset.v }); render(); break;
+    case 'fiscal-enable': saveFiscal({ enabled: el.dataset.on === '1' }); break;
+    case 'fiscal-edit': { const f = state.fiscal || {}; state.fiscalForm = { tradeName: f.tradeName || '', name: f.name || '', nif: f.nif || '', address: f.address || '', vat: Number.isInteger(f.vatBp) ? String(f.vatBp / 100).replace('.', ',') : '' }; render(); break; }
+    case 'fiscal-cancel': state.fiscalForm = null; render(); break;
+    case 'fiscal-save': submitFiscal(); break;
     case 'print-forget': printer.setPrefs({ hasPrinter: false }); toast('Este aparato ya no intentará imprimir.'); render(); break;
     case 'print-pref-width': printer.setPrefs({ width: +el.dataset.v }); render(); break;
     case 'print-pref-plain': printer.setPrefs({ plain: el.dataset.v === '1' }); render(); break;
@@ -2584,7 +2661,7 @@ function resetBusinessState() {
     salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
     exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
     compEdit: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
-    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
+    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
   });
 }
 
@@ -2694,6 +2771,7 @@ function refreshFromRemote() {
   state.editions = v('editions') || [];
   const pr = v('printing'); state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
   const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled) };
+  state.fiscal = v('fiscal') || null;
   if (!state.kitchen.enabled && state.view === 'kitchen') { state.view = 'sell'; state.kitchenOnly = false; }
   state.sales = r.getAllSales(); state.salesLoaded = true; state.salesCount = state.sales.length;
   kitchenNoteSeen();
@@ -2742,6 +2820,7 @@ async function loadBusiness() {
     state.me = (await db.kvGet('me')) || null;
     const pr = await db.kvGet('printing');
     state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
+    state.fiscal = (await db.kvGet('fiscal')) || null;
     const kc = await db.kvGet('kitchen');
     state.kitchen = { enabled: !!(kc && kc.enabled) };
     state.kitchenOnly = state.kitchen.enabled && localGet('caja-cocina-' + state.business.id) === '1';

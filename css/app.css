@@ -599,3 +599,7 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 @media (prefers-reduced-motion: reduce) { .grid.sorting .prod.sortable { animation: none; } }
 .sort-banner .btn { white-space: nowrap; flex: 0 0 auto; } .daybar .btn { white-space: nowrap; }
 .print-sub { margin: 18px 0 2px; font-size: 17px; }
+.fiscal-card .fld { display: block; margin: 8px 0; }
+.fiscal-card .fld span { display: block; font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
+.fiscal-card .fld input { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
+.inv-no { display: block; font-size: 14px; font-weight: 600; color: var(--muted); }

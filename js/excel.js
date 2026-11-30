@@ -165,6 +165,7 @@ export function buildWorkbook(ExcelJS, data) {
   tableSheet(wb, 'Ventas', 'Todas las ventas (incluidas las anuladas)', [
     { key: 'id', header: 'ID', width: 12 },
     { key: 'orderNo', header: 'Nº pedido', width: 10 },
+    { key: 'invoiceNo', header: 'Nº factura', width: 16 },
     { key: 'date', header: 'Fecha', width: 12, fmt: 'dd/mm/yyyy' },
     { key: 'time', header: 'Hora', width: 9, fmt: 'hh:mm' },
     { key: 'day', header: 'Jornada', width: 9 },
@@ -182,7 +183,7 @@ export function buildWorkbook(ExcelJS, data) {
     const d = madrid(s.createdAt);
     const isVoid = s.status === 'void';
     return {
-      id: s.id.slice(0, 8).toUpperCase(), orderNo: s.orderNo ?? null, date: dayOnly(s.createdAt), time: d, day: s.dayId ? dayIndex.get(s.dayId) || '' : '',
+      id: s.id.slice(0, 8).toUpperCase(), orderNo: s.orderNo ?? null, invoiceNo: s.invoiceNo || '', date: dayOnly(s.createdAt), time: d, day: s.dayId ? dayIndex.get(s.dayId) || '' : '',
       status: isVoid ? 'ANULADA' : 'Válida', method: s.method === 'split' ? `Dividida (${s.payments.length})` : methodLabel(s.method),
       // Las anuladas se muestran con importe 0 en las columnas que suman, para que los totales sean correctos.
       total: isVoid ? 0 : eur(s.totalCents), tip: isVoid ? 0 : eur(s.tipCents || 0),
