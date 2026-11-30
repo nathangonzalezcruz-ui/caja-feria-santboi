@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.22.0 · impresora Bluetooth y 58 mm';
+export const APP_VERSION = '0.22.1 · solo imprime el aparato con impresora';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -312,7 +312,10 @@ async function confirmSale() {
     state.lastSale = sale;
     state.printStatus = null;
     if (!duplicate && state.printing.enabled) {
-      if (wantTicket) printSale(sale, true); else state.printStatus = { saleId: sale.id, kind: 'none' };
+      // Solo imprime el aparato que tiene impresora conectada alguna vez; los demás móviles cobran sin dar error.
+      if (!wantTicket) state.printStatus = { saleId: sale.id, kind: 'none' };
+      else if (!printer.getPrefs().hasPrinter) state.printStatus = { saleId: sale.id, kind: 'nodevice' };
+      else printSale(sale, true);
     }
     state.salesCount += duplicate ? 0 : 1;
     if (!duplicate && state.salesLoaded) state.sales.push(sale);
@@ -448,6 +451,7 @@ function renderPrintStatus(s) {
   const st = state.printStatus && state.printStatus.saleId === s.id ? state.printStatus : null;
   if (!st) return '';
   if (st.kind === 'none') return '<p class="print-st muted">Sin ticket.</p>';
+  if (st.kind === 'nodevice') return '<p class="print-st muted">Este aparato no tiene impresora: el ticket no se imprime aquí.</p>';
   if (st.kind === 'printing') return '<p class="print-st">🖨 Imprimiendo ticket…</p>';
   if (st.kind === 'ok') return '<p class="print-st ok">🖨 Ticket impreso</p>';
   return `<div class="print-st err">⚠ No se ha impreso el ticket: ${esc(st.msg)}<br>
@@ -480,7 +484,8 @@ function renderPrintCard() {
       <p class="hint">En cada cobro puedes cambiarlo para ese pedido con el botón «🖨 Ticket».</p>
 
       <h3 class="print-sub">Impresora de este aparato</h3>
-      <p class="hint">Esto se guarda en este aparato (la tablet que tiene la impresora al lado).</p>
+      <p class="hint">Esto se guarda en este aparato (la tablet que tiene la impresora al lado). Los aparatos que nunca han conectado una impresora cobran igual, sin imprimir ni dar error.</p>
+      ${pf.hasPrinter ? '<p class="hint">Este aparato imprime los tickets. <button class="link" data-action="print-forget">Dejar de imprimir en este aparato</button></p>' : ''}
       <p class="sub-q">Conexión</p>
       <div class="seg">${seg('print-pref-conn', 'usb', pf.conn, '🔌 Cable USB')}${seg('print-pref-conn', 'bt', pf.conn, '📶 Bluetooth')}</div>
       <p class="sub-q">Ancho del papel</p>
@@ -2388,6 +2393,7 @@ async function onClick(e) {
     case 'print-enable': setPrinting(el.dataset.on === '1'); break;
     case 'print-connect': connectPrinter(el.dataset.mode); break;
     case 'print-pref-conn': printer.setPrefs({ conn: el.dataset.v }); render(); break;
+    case 'print-forget': printer.setPrefs({ hasPrinter: false }); toast('Este aparato ya no intentará imprimir.'); render(); break;
     case 'print-pref-width': printer.setPrefs({ width: +el.dataset.v }); render(); break;
     case 'print-pref-plain': printer.setPrefs({ plain: el.dataset.v === '1' }); render(); break;
     case 'print-test': testPrint(); break;

@@ -7,7 +7,7 @@ const PREF_KEY = 'caja-impresora';
 export function getPrefs() {
   let p = {};
   try { p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch { p = {}; }
-  return { conn: p.conn === 'bt' ? 'bt' : 'usb', width: p.width === 58 ? 58 : 80, plain: !!p.plain };
+  return { conn: p.conn === 'bt' ? 'bt' : 'usb', width: p.width === 58 ? 58 : 80, plain: !!p.plain, hasPrinter: !!p.hasPrinter };
 }
 export function setPrefs(patch) {
   const p = { ...getPrefs(), ...patch };
@@ -210,6 +210,7 @@ export async function connect(mode = getPrefs().conn) {
     const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
     await openBle(device);
   }
+  setPrefs({ hasPrinter: true });           // este aparato es el que imprime
   return link.name;
 }
 
