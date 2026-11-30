@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.24.0 · producto personalizado';
+export const APP_VERSION = '0.25.0 · combos con elección';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -84,7 +84,8 @@ const state = {
   statsSort: 'income',   // 'income' | 'units' | 'margin'
   edition: null,         // { name } edición en curso
   editions: [],          // ferias archivadas
-  compEdit: null,        // { productId, comps: {id: qty} } edición de lo que lleva un combo
+  compEdit: null,        // { productId, comps: {id: qty}, groups: [{id, label, opts: [ids]}] } edición de un combo
+  choicePick: null,      // { productId, picks: {groupId: optionId} } elegir opciones de un combo al vender
   compareWith: null,     // id de edición archivada a comparar
   linePrice: null,       // { productId, text } precio especial de una línea del pedido
   partners: [],          // socios guardados
@@ -138,10 +139,24 @@ function showError(msg) { toast(msg, 'error'); console.error(msg); }
 // ---------- Lógica del pedido ----------
 function order() { return priceOrder(state.draft.lines, state.products); }
 
-function addToOrder(productId) {
-  const p = state.products.find(x => x.id === productId);
+function addToOrder(productId, choice = null) {
+  const p = state.products.find(x => x.id === baseId(productId));
   if (!p) return;
   if (p.priceCents === null) { toast(`«${p.name}»: precio pendiente. Ponlo en Ajustes.`, 'error'); return; }
+  const groups = (p.choices || []).filter(g => g.options.length);
+  if (groups.length && !choice) {
+    // Combo con elección: preguntar qué quiere el cliente (si un grupo tiene una sola opción, se elige sola)
+    const picks = {};
+    for (const g of groups) if (g.options.length === 1) picks[g.id] = g.options[0];
+    state.choicePick = { productId: p.id, picks };
+    render(); return;
+  }
+  if (choice) {
+    const id = p.id + '|' + choice.ids.join('+');
+    const line = state.draft.lines.find(l => l.productId === id);
+    if (line) line.qty += 1; else state.draft.lines.push({ productId: id, qty: 1, choice });
+    saveDraft(); render(); return;
+  }
   const line = state.draft.lines.find(l => l.productId === productId);
   if (line) line.qty += 1; else state.draft.lines.push({ productId, qty: 1 });
   saveDraft();
@@ -283,7 +298,8 @@ async function confirmSale() {
       productId: l.productId, name: l.name, qty: l.qty,
       unitPriceCents: l.unitPriceCents, lineTotalCents: l.lineTotalCents,
       unitCostCents: l.unitCostCents ?? null,     // coste en ese momento (null = falta)
-      components: componentsSnapshot(l.productId), // lo que lleva (si es un combo), tal y como está ahora
+      components: componentsSnapshot(l.productId, l.choice), // lo que lleva (si es un combo), con lo elegido
+      ...(l.choice ? { choice: l.choice } : {}),
       listPriceCents: l.listPriceCents ?? null,   // precio normal de la carta en ese momento
       special: !!l.special, discountCents: l.discountCents || 0,
       ...(l.custom ? { custom: true, food: !!l.custom.food } : {}),
@@ -399,18 +415,28 @@ function applyOrder(ids) {
 
 // ---------- Tickets (solo si el negocio imprime) ----------
 /** ¿Este producto lleva ticket? Sí si está marcado como comida o si es un combo que lleva comida. */
+const baseId = id => String(id).split('|')[0];
 function isFood(productId, seen = new Set()) {
-  const p = state.products.find(x => x.id === productId);
-  if (!p || seen.has(productId)) return false;
+  const id = baseId(productId);
+  const p = state.products.find(x => x.id === id);
+  if (!p || seen.has(id)) return false;
   if (p.food) return true;
-  seen.add(productId);
-  return (p.components || []).some(c => isFood(c.productId, seen));
+  seen.add(id);
+  return (p.components || []).some(c => isFood(c.productId, seen))
+    || (p.choices || []).some(g => g.options.some(o => isFood(o, seen)));
 }
-function itemIsFood(it) { return it.custom ? !!it.food : isFood(it.productId); }
+/** ¿Esta línea vendida lleva comida? En combos con elección cuenta lo que se ha elegido. */
+function itemIsFood(it) {
+  if (it.custom) return !!it.food;
+  const p = state.products.find(x => x.id === baseId(it.productId));
+  if (p && p.food) return true;
+  if (it.components && it.components.length) return it.components.some(c => isFood(c.productId));
+  return isFood(it.productId);
+}
 function saleNeedsTicket(sale) {
   return sale.items.some(i => itemIsFood(i) || (i.components || []).some(c => isFood(c.productId)));
 }
-function orderHasFood(o) { return o.lines.some(l => (l.custom ? !!l.custom.food : isFood(l.productId))); }
+function orderHasFood(o) { return o.lines.some(l => (l.custom ? !!l.custom.food : itemIsFood({ productId: l.productId, components: componentsSnapshot(l.productId, l.choice) }))); }
 /** ¿Se imprime ticket para este pedido? Lo elegido en el cobro manda; si no, «siempre» o «si lleva comida». */
 function ticketWanted(o) {
   const d = state.draft.ticket;
@@ -509,6 +535,40 @@ function renderPrintCard() {
       ${pf.conn === 'bt' && printer.serialSupported() ? '<p class="hint">¿No sale tu impresora en la lista? Algunas solo tienen Bluetooth «clásico»: <button class="link" data-action="print-connect" data-mode="serial">probar con Bluetooth clásico</button> (antes empareja la impresora en los ajustes de Bluetooth de Android; el código suele ser 0000 o 1234).</p>' : ''}
       ${pf.conn === 'bt' ? '<p class="hint">Si se apaga la impresora o se recarga la app, puede que tengas que pulsar «Conectar impresora» otra vez.</p>' : ''}`}` : ''}
     </section>`;
+}
+
+// ---------- Combos con elección ----------
+function syncGroupLabels() {
+  const ce = state.compEdit; if (!ce) return;
+  for (const g of ce.groups) { const i = document.getElementById('cgl-' + g.id); if (i) g.label = i.value; }
+}
+function renderChoicePick() {
+  const cp = state.choicePick;
+  const p = state.products.find(x => x.id === cp.productId);
+  if (!p) { state.choicePick = null; return ''; }
+  const groups = (p.choices || []).filter(g => g.options.length);
+  const nameOf = id => state.products.find(x => x.id === id)?.name || '?';
+  const done = groups.every(g => cp.picks[g.id]);
+  return `
+  <div class="overlay edit-layer">
+    <div class="detail choice-pick" role="dialog" aria-label="Elegir opciones de ${esc(p.name)}">
+      <div class="detail-head"><h2>${esc(p.name)} · ${formatEuros(p.priceCents)}</h2><button class="btn ghost" data-action="pick-cancel">Cancelar</button></div>
+      ${groups.map(g => `
+        <p class="pick-label">${esc(g.label || 'Elige')}</p>
+        <div class="pick-opts">${g.options.map(o => `<button class="pick-opt ${cp.picks[g.id] === o ? 'on' : ''}" data-action="pick-opt" data-g="${g.id}" data-id="${o}">${cp.picks[g.id] === o ? '✓ ' : ''}${esc(nameOf(o))}</button>`).join('')}</div>`).join('')}
+      <button class="btn primary big full" data-action="pick-add" ${done ? '' : 'disabled'}>${done ? 'Añadir al pedido' : 'Elige una opción de cada'}</button>
+    </div>
+  </div>`;
+}
+function pickAdd() {
+  const cp = state.choicePick; if (!cp) return;
+  const p = state.products.find(x => x.id === cp.productId); if (!p) return;
+  const groups = (p.choices || []).filter(g => g.options.length);
+  if (!groups.every(g => cp.picks[g.id])) return;
+  const ids = groups.map(g => cp.picks[g.id]);
+  const names = ids.map(id => state.products.find(x => x.id === id)?.name || '?');
+  state.choicePick = null;
+  addToOrder(p.id, { ids, names });
 }
 
 // ---------- Producto personalizado (fuera de carta) ----------
@@ -935,6 +995,7 @@ function renderInner(app) {
     ${state.expenseEdit ? renderExpenseEdit() : ''}
     ${state.excelPreview ? renderExcelPreview() : ''}
     ${state.compEdit ? renderCompEdit() : ''}
+    ${state.choicePick ? renderChoicePick() : ''}
     ${state.linePrice ? renderLinePrice() : ''}
     ${state.modal ? renderModal(state.modal) : ''}
     <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
@@ -1260,7 +1321,7 @@ function renderCartaCard() {
         </div>
       </div>
       <div class="row-status"><span id="status-${p.id}">${productStatus(p)}</span>
-        <button class="link comp-btn" data-action="comp-edit" data-id="${p.id}">🧩 ${p.components && p.components.length ? 'Combo: ' + esc(compSummary(p)) : 'Es un combo…'}</button></div>
+        <button class="link comp-btn" data-action="comp-edit" data-id="${p.id}">🧩 ${(p.components && p.components.length) || (p.choices && p.choices.length) ? 'Combo: ' + esc(compSummary(p)) : 'Es un combo…'}</button></div>
     </div>`).join('');
   const pendingPrices = state.products.filter(p => p.priceCents === null).length;
   const missingCost = state.products.filter(p => p.costCents === null).length;
@@ -2002,24 +2063,44 @@ function renderLinePrice() {
 
 // ---------- Combos: qué lleva cada producto ----------
 function compSummary(p) {
-  return (p.components || []).map(c => `${c.qty}× ${state.products.find(x => x.id === c.productId)?.name || '?'}`).join(', ');
+  const nameOf = id => state.products.find(x => x.id === id)?.name || '?';
+  return [
+    ...(p.components || []).map(c => `${c.qty}× ${nameOf(c.productId)}`),
+    ...(p.choices || []).map(g => `${g.label || 'Elige'}: ${g.options.map(nameOf).join(' / ')}`),
+  ].join(', ');
 }
-function componentsSnapshot(productId) {
-  const p = state.products.find(x => x.id === productId);
-  if (!p || !p.components || !p.components.length) return null;
-  return p.components.map(c => ({ productId: c.productId, name: state.products.find(x => x.id === c.productId)?.name || '?', qty: c.qty }));
+function componentsSnapshot(productId, choice = null) {
+  const p = state.products.find(x => x.id === baseId(productId));
+  if (!p) return null;
+  const nameOf = id => state.products.find(x => x.id === id)?.name || '?';
+  const list = (p.components || []).map(c => ({ productId: c.productId, name: nameOf(c.productId), qty: c.qty }));
+  if (choice && choice.ids) for (const id of choice.ids) {
+    const ex = list.find(c => c.productId === id);
+    if (ex) ex.qty += 1; else list.push({ productId: id, name: nameOf(id), qty: 1 });
+  }
+  return list.length ? list : null;
 }
 function startCompEdit(id) {
   const p = state.products.find(x => x.id === id); if (!p) return;
-  state.compEdit = { productId: id, comps: Object.fromEntries((p.components || []).map(c => [c.productId, c.qty])) };
+  state.compEdit = { productId: id, comps: Object.fromEntries((p.components || []).map(c => [c.productId, c.qty])),
+    groups: (p.choices || []).map(g => ({ id: g.id, label: g.label || '', opts: [...g.options] })) };
   render();
 }
 function renderCompEdit() {
   const ce = state.compEdit;
   const p = state.products.find(x => x.id === ce.productId);
   if (!p) { state.compEdit = null; return ''; }
-  const others = state.products.filter(x => x.id !== p.id && !(x.components && x.components.length));
+  const others = state.products.filter(x => x.id !== p.id && !(x.components && x.components.length) && !(x.choices && x.choices.length));
   const total = Object.values(ce.comps).reduce((a, b) => a + b, 0);
+  const groupsHtml = ce.groups.map((g, gi) => `
+    <div class="choice-group">
+      <div class="cg-head">
+        <label class="fld"><span>Elección ${gi + 1}: nombre (por ejemplo «Bebida»)</span><input type="text" id="cgl-${g.id}" value="${esc(g.label)}" placeholder="Bebida" maxlength="30"></label>
+        <button class="btn small danger" data-action="cg-del" data-g="${g.id}">Quitar</button>
+      </div>
+      <p class="hint">Toca las opciones entre las que puede elegir el cliente (una por combo):</p>
+      <div class="cg-opts">${others.map(o => `<button class="chip-opt ${g.opts.includes(o.id) ? 'on' : ''}" data-action="cg-opt" data-g="${g.id}" data-id="${o.id}">${g.opts.includes(o.id) ? '✓ ' : ''}${esc(o.name)}</button>`).join('')}</div>
+    </div>`).join('');
   return `
   <div class="overlay edit-layer">
     <div class="detail" role="dialog" aria-label="Qué lleva ${esc(p.name)}">
@@ -2034,18 +2115,25 @@ function renderCompEdit() {
             <button class="qbtn" data-action="comp-qty" data-id="${o.id}" data-d="1" aria-label="Añadir">+</button>
           </div>
         </div>`).join('')}</div>
-      <button class="btn primary big full" data-action="comp-save">${total ? `Guardar (${total} producto${total === 1 ? '' : 's'})` : 'Guardar: no es un combo'}</button>
+      <h3 class="sub-h">Opciones a elegir</h3>
+      <p class="hint">Si el combo es «una cosa u otra» (por ejemplo, cerveza o refresco), crea una elección: al venderlo, la app preguntará qué quiere el cliente. El precio es el del combo.</p>
+      ${groupsHtml}
+      <button class="btn full" data-action="cg-add">+ Añadir elección</button>
+      <button class="btn primary big full" data-action="comp-save">${total || ce.groups.some(g => g.opts.length) ? 'Guardar combo' : 'Guardar: no es un combo'}</button>
     </div>
   </div>`;
 }
 async function saveCompEdit() {
   const ce = state.compEdit; const p = state.products.find(x => x.id === ce.productId);
   if (!p) { state.compEdit = null; render(); return; }
+  syncGroupLabels();
   const comps = Object.entries(ce.comps).filter(([, q]) => q > 0).map(([productId, qty]) => ({ productId, qty }));
+  const choices = ce.groups.filter(g => g.opts.length).map(g => ({ id: g.id, label: g.label.trim() || 'Elige', options: g.opts }));
   p.components = comps.length ? comps : undefined;
+  p.choices = choices.length ? choices : undefined;
   state.compEdit = null;
   await saveProducts();
-  toast(comps.length ? `«${p.name}» lleva: ${compSummary(p)}` : `«${p.name}» ya no es un combo.`);
+  toast(comps.length || choices.length ? `«${p.name}» lleva: ${compSummary(p)}` : `«${p.name}» ya no es un combo.`);
   render();
 }
 
@@ -2541,6 +2629,12 @@ async function onClick(e) {
     }
     case 'pin': pinKey(el.dataset.k); break;
     case 'custom-open': openCustom(); break;
+    case 'pick-opt': state.choicePick.picks[el.dataset.g] = el.dataset.id; render(); break;
+    case 'pick-add': pickAdd(); break;
+    case 'pick-cancel': state.choicePick = null; render(); break;
+    case 'cg-add': syncGroupLabels(); state.compEdit.groups.push({ id: 'g' + uuid().slice(0, 6), label: '', opts: [] }); render(); break;
+    case 'cg-del': syncGroupLabels(); state.compEdit.groups = state.compEdit.groups.filter(g => g.id !== el.dataset.g); render(); break;
+    case 'cg-opt': { syncGroupLabels(); const g = state.compEdit.groups.find(x => x.id === el.dataset.g); if (g) { const id = el.dataset.id; g.opts = g.opts.includes(id) ? g.opts.filter(x => x !== id) : [...g.opts, id]; } render(); break; }
     case 'sort-grid': state.sortingGrid = el.dataset.on === '1'; render(); break;
     case 'day-open-skip': openDay(true); break;
     case 'code-back': state.codeForm = null; switchBusiness(); break;
@@ -2556,7 +2650,7 @@ async function onClick(e) {
     case 'lp-normal': setLinePrice(null); break;
     case 'lp-free': setLinePrice(0); break;
     case 'lp-cancel': state.linePrice = null; render(); break;
-    case 'comp-qty': { const c = state.compEdit; const id = el.dataset.id; c.comps[id] = Math.max(0, Math.min(20, (c.comps[id] || 0) + parseInt(el.dataset.d, 10))); render(); break; }
+    case 'comp-qty': { syncGroupLabels(); const c = state.compEdit; const id = el.dataset.id; c.comps[id] = Math.max(0, Math.min(20, (c.comps[id] || 0) + parseInt(el.dataset.d, 10))); render(); break; }
     case 'comp-save': saveCompEdit(); break;
     case 'comp-cancel': state.compEdit = null; render(); break;
     case 'edition-finish': askFinishEdition(); break;
@@ -2701,7 +2795,7 @@ function resetBusinessState() {
     ready: false, fatal: null, view: 'sell', products: [], draft: newDraft(), sheetOpen: false, saving: false, lastSale: null,
     salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
     exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
-    compEdit: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
+    compEdit: null, choicePick: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
     me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
   });
 }

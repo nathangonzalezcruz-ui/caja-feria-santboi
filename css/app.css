@@ -611,3 +611,18 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 .modal .fld span { display: block; font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
 .modal .fld input { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
 .modal .cu-food { margin: 6px 0; }
+
+/* Combos con elección */
+.choice-group { border: 1px solid var(--line); border-radius: 12px; padding: 10px; margin: 8px 0; background: var(--bg); }
+.cg-head { display: flex; gap: 8px; align-items: flex-end; }
+.cg-head .fld { flex: 1; margin: 0; }
+.cg-head .fld span { display: block; font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
+.cg-head .fld input { width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
+.cg-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-opt { min-height: 40px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: #fff; font-weight: 600; }
+.chip-opt.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+.pick-label { margin: 14px 0 6px; font-weight: 800; font-size: 18px; }
+.pick-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.pick-opt { min-height: 64px; padding: 10px; border-radius: 14px; border: 2px solid var(--line); background: #fff; font-size: 17px; font-weight: 700; }
+.pick-opt.on { border-color: var(--ink); background: #eef6f1; }
+.choice-pick .btn.primary { margin-top: 16px; }
