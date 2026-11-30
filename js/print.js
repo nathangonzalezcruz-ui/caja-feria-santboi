@@ -1,12 +1,26 @@
-// Impresión de tickets en impresora térmica (ESC/POS) por USB, con WebUSB.
-// Funciona en Chrome para Android y en Chrome de ordenador. NO funciona en iPhone/iPad
-// ni dentro de la vista previa (el navegador lo bloquea).
+// Impresión de tickets en impresora térmica (ESC/POS) por cable USB (WebUSB) o por Bluetooth
+// (Web Bluetooth, o Bluetooth clásico con Web Serial si el navegador lo permite).
+// Funciona en Chrome para Android y de ordenador. NO funciona en iPhone/iPad ni en la vista previa.
 
-const LINE = 48;   // caracteres por línea en papel de 80 mm (fuente A)
-
-export function usbSupported() {
-  return typeof navigator !== 'undefined' && !!navigator.usb && window.isSecureContext;
+// Preferencias de impresora de ESTE aparato (la impresora está físicamente junto a él)
+const PREF_KEY = 'caja-impresora';
+export function getPrefs() {
+  let p = {};
+  try { p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); } catch { p = {}; }
+  return { conn: p.conn === 'bt' ? 'bt' : 'usb', width: p.width === 58 ? 58 : 80, plain: !!p.plain };
 }
+export function setPrefs(patch) {
+  const p = { ...getPrefs(), ...patch };
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(p)); } catch { /* sin almacenamiento */ }
+  return p;
+}
+const lineWidth = w => (w === 58 ? 32 : 48);   // caracteres por línea (fuente A)
+
+const secure = () => typeof navigator !== 'undefined' && window.isSecureContext;
+export function usbSupported() { return secure() && !!navigator.usb; }
+export function bleSupported() { return secure() && !!navigator.bluetooth; }
+export function serialSupported() { return secure() && !!navigator.serial; }
+export function supported(conn) { return conn === 'bt' ? (bleSupported() || serialSupported()) : usbSupported(); }
 
 // --- Texto: tabla de caracteres PC858 (español + €) ---
 const CP858 = {
@@ -15,9 +29,14 @@ const CP858 = {
   'Ü': 0x9a, 'á': 0xa0, 'í': 0xa1, 'ó': 0xa2, 'ú': 0xa3, 'ñ': 0xa4, 'Ñ': 0xa5, 'ª': 0xa6, 'º': 0xa7, '¿': 0xa8,
   '¡': 0xad, 'Á': 0xb5, 'À': 0xb7, '€': 0xd5, 'Í': 0xd6, 'Ó': 0xe0, 'Ú': 0xe9, '·': 0xfa, '×': 0x78,
 };
-export function encode(text) {
+/** Quita acentos para impresoras que no tienen la tabla de caracteres española. */
+function plainText(t) {
+  return String(t).replace(/€/g, 'EUR').replace(/ñ/g, 'n').replace(/Ñ/g, 'N').replace(/[¿¡]/g, '').replace(/[ºª·]/g, '.')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+export function encode(text, plain = false) {
   const out = [];
-  for (const ch of String(text).normalize('NFC')) {
+  for (const ch of String(plain ? plainText(text) : text).normalize('NFC')) {
     const c = ch.codePointAt(0);
     if (c >= 0x20 && c < 0x7f) out.push(c);
     else if (ch === '\n') out.push(0x0a);
@@ -40,19 +59,22 @@ const cmd = {
 };
 
 const money = c => (c / 100).toFixed(2).replace('.', ',') + ' €';
-const pad2 = (left, right, width = LINE) => {
+const pad2 = (left, right, width) => {
   const l = String(left), r = String(right);
   const space = width - l.length - r.length;
-  return space >= 1 ? l + ' '.repeat(space) + r : l.slice(0, width - r.length - 1) + ' ' + r;
+  if (space >= 1) return l + ' '.repeat(space) + r;
+  // No cabe en una línea (papel estrecho): el nombre entero arriba y el importe a la derecha debajo
+  return l + '\n' + ' '.repeat(Math.max(0, width - r.length)) + r;
 };
 const madrid = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
 /** Construye los bytes del ticket de una venta. */
-export function buildTicket(sale, { title }) {
+export function buildTicket(sale, { title, width = getPrefs().width, plain = getPrefs().plain } = {}) {
+  const LINE = lineWidth(width);
   const b = [];
   const add = arr => { for (const x of arr) b.push(x); };
-  const text = t => add(encode(t));
-  add(cmd.init); add(cmd.codepage);
+  const text = t => add(encode(t, plain));
+  add(cmd.init); if (!plain) add(cmd.codepage);
   add(cmd.align(1)); add(cmd.bold(true)); text((title || '').toUpperCase() + '\n'); add(cmd.bold(false));
   text(madrid(sale.createdAt) + '\n');
   add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
@@ -62,13 +84,13 @@ export function buildTicket(sale, { title }) {
     add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
   }
   add(cmd.size(1, 2));                          // productos en doble alto, fáciles de leer en cocina
-  for (const i of sale.items) text(pad2(`${i.qty} x ${i.name}`, money(i.lineTotalCents)) + '\n');
+  for (const i of sale.items) text(pad2(`${i.qty} x ${i.name}`, money(i.lineTotalCents), LINE) + '\n');
   add(cmd.size(1, 1));
   for (const i of sale.items) if (i.components && i.components.length) {
     text(`  ${i.name}: ${i.components.map(c => `${c.qty * i.qty} ${c.name}`).join(', ')}\n`);
   }
   text('-'.repeat(LINE) + '\n');
-  add(cmd.bold(true)); add(cmd.size(1, 2)); text(pad2('TOTAL', money(sale.totalCents)) + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+  add(cmd.bold(true)); add(cmd.size(1, 2)); text(pad2('TOTAL', money(sale.totalCents), LINE) + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
   const meth = sale.method === 'split' ? `Pagado entre ${sale.payments.length}` : sale.method === 'card' ? 'Pagado con tarjeta' : 'Pagado en efectivo';
   text(meth + '\n');
   add(cmd.align(1)); text('\n¡Gracias!\n');
@@ -76,17 +98,19 @@ export function buildTicket(sale, { title }) {
   return new Uint8Array(b);
 }
 
-export function buildTestTicket({ title }) {
+export function buildTestTicket({ title, width, plain } = {}) {
+  const p = getPrefs();
   return buildTicket({
     createdAt: new Date().toISOString(), orderNo: 0, totalCents: 0, method: 'cash',
-    items: [{ qty: 1, name: 'Ticket de prueba · ñ á é í ó ú €', lineTotalCents: 0 }],
-  }, { title });
+    items: [{ qty: 1, name: 'Prueba ñ á é í ó ú €', lineTotalCents: 0 }],
+  }, { title, width: width ?? p.width, plain: plain ?? p.plain });
 }
 
-// --- Conexión USB ---
-let device = null, outEp = null, ifaceNo = null;
+// --- Conexión ---
+let link = null;   // { kind, name, write(bytes), isOpen() }
 
-async function open(d) {
+// USB
+async function openUsb(d) {
   if (!d.opened) await d.open();
   if (d.configuration === null) await d.selectConfiguration(1);
   for (const iface of d.configuration.interfaces) {
@@ -94,45 +118,114 @@ async function open(d) {
     const ep = alt.endpoints.find(e => e.direction === 'out' && e.type === 'bulk');
     if (ep) {
       if (!iface.claimed) await d.claimInterface(iface.interfaceNumber);
-      device = d; outEp = ep.endpointNumber; ifaceNo = iface.interfaceNumber;
+      link = { kind: 'usb', name: d.productName || 'Impresora USB', isOpen: () => d.opened, write: bytes => d.transferOut(ep.endpointNumber, bytes), dev: d };
       return true;
     }
   }
   throw new Error('La impresora no tiene una salida de datos USB reconocible.');
 }
 
-/** Intenta reconectar sin preguntar a una impresora ya autorizada antes. */
+// Bluetooth de bajo consumo (BLE): servicios habituales de las impresoras térmicas baratas
+const BLE_SERVICES = [
+  '000018f0-0000-1000-8000-00805f9b34fb', 'e7810a71-73ae-499d-8c15-faa9aef0c3f2', '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  '0000ff00-0000-1000-8000-00805f9b34fb', '0000ffe0-0000-1000-8000-00805f9b34fb', '0000fee7-0000-1000-8000-00805f9b34fb',
+  '0000ae30-0000-1000-8000-00805f9b34fb', '0000ff12-0000-1000-8000-00805f9b34fb',
+];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function openBle(device) {
+  const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+  let ch = null;
+  const services = await server.getPrimaryServices();
+  for (const sv of services) {
+    let chars = [];
+    try { chars = await sv.getCharacteristics(); } catch { continue; }
+    ch = chars.find(c => c.properties.writeWithoutResponse) || chars.find(c => c.properties.write);
+    if (ch) break;
+  }
+  if (!ch) throw new Error('Esta impresora no deja enviarle datos por Bluetooth de bajo consumo.');
+  let chunk = 180;
+  const writeOne = async part => {
+    if (ch.properties.writeWithoutResponse && ch.writeValueWithoutResponse) { await ch.writeValueWithoutResponse(part); await sleep(25); }
+    else await (ch.writeValueWithResponse ? ch.writeValueWithResponse(part) : ch.writeValue(part));
+  };
+  link = {
+    kind: 'bt', name: device.name || 'Impresora Bluetooth', dev: device,
+    isOpen: () => device.gatt.connected,
+    async write(bytes) {
+      for (let i = 0; i < bytes.length;) {
+        const part = bytes.slice(i, i + chunk);
+        try { await writeOne(part); i += part.length; }
+        catch (e) { if (chunk > 20) { chunk = 20; continue; } throw e; }   // paquetes más pequeños si no los acepta
+      }
+    },
+  };
+  device.addEventListener('gattserverdisconnected', () => { /* se reconecta al imprimir */ }, { once: true });
+  return true;
+}
+
+// Bluetooth clásico (puerto serie), si Chrome lo permite en este aparato
+const SPP = '00001101-0000-1000-8000-00805f9b34fb';
+async function openSerial(port) {
+  if (!port.writable) await port.open({ baudRate: 9600 });
+  link = {
+    kind: 'serial', name: 'Impresora Bluetooth', dev: port,
+    isOpen: () => !!port.writable,
+    async write(bytes) { const w = port.writable.getWriter(); try { await w.write(bytes); } finally { w.releaseLock(); } },
+  };
+  return true;
+}
+
+/** Reconecta sin preguntar a la impresora ya autorizada en este aparato (si el navegador lo permite). */
 export async function reconnect() {
-  if (!usbSupported()) return false;
-  if (device && device.opened) return true;
-  const list = await navigator.usb.getDevices();
-  for (const d of list) { try { await open(d); return true; } catch { /* sigue */ } }
+  if (link && link.isOpen()) return true;
+  const { conn } = getPrefs();
+  try {
+    if (link && link.kind === 'bt') return await openBle(link.dev);
+    if (link && link.kind === 'serial') return await openSerial(link.dev);
+    if (conn === 'usb' && usbSupported()) {
+      for (const d of await navigator.usb.getDevices()) { try { return await openUsb(d); } catch { /* sigue */ } }
+    }
+    if (conn === 'bt' && bleSupported() && navigator.bluetooth.getDevices) {
+      for (const d of await navigator.bluetooth.getDevices()) { try { return await openBle(d); } catch { /* sigue */ } }
+    }
+    if (conn === 'bt' && serialSupported()) {
+      for (const p of await navigator.serial.getPorts()) { try { return await openSerial(p); } catch { /* sigue */ } }
+    }
+  } catch { /* nada */ }
   return false;
 }
 
-/** Pide al usuario elegir la impresora (necesita un toque en un botón). */
-export async function connect() {
-  if (!usbSupported()) throw new Error('Este navegador no puede usar impresoras USB. Usad Chrome en una tablet Android.');
-  const d = await navigator.usb.requestDevice({ filters: [] });
-  await open(d);
-  return d.productName || 'Impresora USB';
+/** Pide al usuario elegir la impresora (necesita un toque en un botón). mode: 'usb' | 'bt' | 'serial' */
+export async function connect(mode = getPrefs().conn) {
+  if (mode === 'usb') {
+    if (!usbSupported()) throw new Error('Este navegador no puede usar impresoras USB. Usad Chrome en una tablet Android.');
+    const d = await navigator.usb.requestDevice({ filters: [] });
+    await openUsb(d);
+  } else if (mode === 'serial') {
+    if (!serialSupported()) throw new Error('Este navegador no permite el Bluetooth clásico.');
+    const port = await navigator.serial.requestPort({ allowedBluetoothServiceClassIds: [SPP], filters: [{ bluetoothServiceClassId: SPP }] });
+    await openSerial(port);
+  } else {
+    if (!bleSupported()) throw new Error('Este navegador no puede usar Bluetooth. Usad Chrome en una tablet Android con el Bluetooth activado.');
+    const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
+    await openBle(device);
+  }
+  return link.name;
 }
 
-export function printerName() { return device ? (device.productName || 'Impresora USB') : null; }
-export function isConnected() { return !!(device && device.opened); }
+export function printerName() { return link ? link.name : null; }
+export function isConnected() { return !!(link && link.isOpen()); }
 
 export async function send(bytes) {
-  if (!isConnected() && !(await reconnect())) throw new Error('No hay ninguna impresora conectada a este aparato.');
+  if (!isConnected() && !(await reconnect())) throw new Error('No hay ninguna impresora conectada a este aparato. Pulsa «Conectar impresora» en Ajustes.');
   try {
-    await device.transferOut(outEp, bytes);
+    await link.write(bytes);
   } catch (e) {
-    device = null;                                   // se ha desconectado: reintenta una vez
-    if (await reconnect()) await device.transferOut(outEp, bytes);
+    if (await reconnect()) await link.write(bytes);     // se había desconectado: reintenta una vez
     else throw new Error('Se ha perdido la conexión con la impresora.');
   }
 }
 
 if (typeof navigator !== 'undefined' && navigator.usb) {
-  navigator.usb.addEventListener('disconnect', ev => { if (ev.device === device) { device = null; } });
+  navigator.usb.addEventListener('disconnect', ev => { if (link && ev.device === link.dev) link = null; });
 }
-export { ifaceNo as _ifaceNo };

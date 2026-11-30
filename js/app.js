@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.21.0 · ordenar arrastrando';
+export const APP_VERSION = '0.22.0 · impresora Bluetooth y 58 mm';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -433,9 +433,9 @@ async function setPrinting(enabled, always = state.printing.always) {
   await db.kvSet('printing', state.printing);
   render();
 }
-async function connectPrinter() {
+async function connectPrinter(mode) {
   state.printBusy = true; render();
-  try { const name = await printer.connect(); toast('Impresora conectada: ' + name); }
+  try { const name = await printer.connect(mode); toast('Impresora conectada: ' + name); }
   catch (err) { if (err && err.name !== 'NotFoundError') toast('No se ha podido conectar: ' + err.message, 'error'); }
   state.printBusy = false; render();
 }
@@ -456,8 +456,10 @@ function renderPrintStatus(s) {
 function renderPrintCard() {
   const on = state.printing.enabled;
   const foodCount = state.products.filter(p => isFood(p.id)).length;
-  const supported = printer.usbSupported();
-  const connected = supported && printer.isConnected();
+  const pf = printer.getPrefs();
+  const supported = printer.supported(pf.conn);
+  const connected = printer.isConnected();
+  const seg = (action, value, cur, label) => `<button class="seg-btn ${String(cur) === String(value) ? 'sel' : ''}" data-action="${action}" data-v="${value}">${label}</button>`;
   return `
     <section class="card print-card">
       <h2>🖨 Tickets</h2>
@@ -476,12 +478,25 @@ function renderPrintCard() {
         <button class="seg-btn ${!state.printing.always ? 'sel' : ''}" data-action="print-always" data-on="0">Solo con comida</button>
       </div>
       <p class="hint">En cada cobro puedes cambiarlo para ese pedido con el botón «🖨 Ticket».</p>
-      ${!supported ? `<p class="warn-box">Este aparato o navegador no puede usar la impresora USB${window.__CAJA_PREVIEW ? ' (en la vista previa está bloqueado)' : ''}. Hay que usar <strong>Chrome en la tablet Android</strong> con la impresora conectada por cable.</p>` : `
+
+      <h3 class="print-sub">Impresora de este aparato</h3>
+      <p class="hint">Esto se guarda en este aparato (la tablet que tiene la impresora al lado).</p>
+      <p class="sub-q">Conexión</p>
+      <div class="seg">${seg('print-pref-conn', 'usb', pf.conn, '🔌 Cable USB')}${seg('print-pref-conn', 'bt', pf.conn, '📶 Bluetooth')}</div>
+      <p class="sub-q">Ancho del papel</p>
+      <div class="seg">${seg('print-pref-width', 80, pf.width, '80 mm (grande)')}${seg('print-pref-width', 58, pf.width, '58 mm (pequeña)')}</div>
+      <p class="sub-q">Letras</p>
+      <div class="seg">${seg('print-pref-plain', 0, pf.plain ? 1 : 0, 'Con acentos y €')}${seg('print-pref-plain', 1, pf.plain ? 1 : 0, 'Sin acentos')}</div>
+      <p class="hint">Si en el ticket salen símbolos raros en lugar de á, ñ o €, elige «Sin acentos».</p>
+      ${!supported ? `<p class="warn-box">Este aparato o navegador no puede usar la impresora ${pf.conn === 'bt' ? 'por Bluetooth' : 'USB'}${window.__CAJA_PREVIEW ? ' (en la vista previa está bloqueado)' : ''}. Hay que usar <strong>Chrome en la tablet Android</strong>${pf.conn === 'bt' ? ' con el Bluetooth activado' : ' con la impresora conectada por cable'}.</p>` : `
+      ${pf.conn === 'bt' ? `<p class="hint">Enciende la impresora (botón redondo) y activa el Bluetooth de la tablet. <strong>No hace falta emparejarla</strong> en los ajustes de Android: al pulsar «Conectar impresora», Chrome enseña una lista y eliges la impresora. Si Chrome pide permiso de ubicación o de dispositivos cercanos, acéptalo.</p>` : ''}
       <p>Impresora: <strong>${connected ? esc(printer.printerName()) + ' ✓ conectada' : 'no conectada en este aparato'}</strong></p>
       <div class="btn-row">
-        <button class="btn" data-action="print-connect" ${state.printBusy ? 'disabled' : ''}>${connected ? 'Cambiar impresora' : 'Conectar impresora'}</button>
+        <button class="btn" data-action="print-connect" data-mode="${pf.conn}" ${state.printBusy ? 'disabled' : ''}>${connected ? 'Cambiar impresora' : 'Conectar impresora'}</button>
         <button class="btn" data-action="print-test" ${connected ? '' : 'disabled'}>Ticket de prueba</button>
-      </div>`}` : ''}
+      </div>
+      ${pf.conn === 'bt' && printer.serialSupported() ? '<p class="hint">¿No sale tu impresora en la lista? Algunas solo tienen Bluetooth «clásico»: <button class="link" data-action="print-connect" data-mode="serial">probar con Bluetooth clásico</button> (antes empareja la impresora en los ajustes de Bluetooth de Android; el código suele ser 0000 o 1234).</p>' : ''}
+      ${pf.conn === 'bt' ? '<p class="hint">Si se apaga la impresora o se recarga la app, puede que tengas que pulsar «Conectar impresora» otra vez.</p>' : ''}`}` : ''}
     </section>`;
 }
 
@@ -2371,7 +2386,10 @@ async function onClick(e) {
     case 'export-excel': exportExcel(); break;
     case 'set-sec': state.setSec = el.dataset.sec; if (state.setSec === 'gastos') loadSales(); render(); break;
     case 'print-enable': setPrinting(el.dataset.on === '1'); break;
-    case 'print-connect': connectPrinter(); break;
+    case 'print-connect': connectPrinter(el.dataset.mode); break;
+    case 'print-pref-conn': printer.setPrefs({ conn: el.dataset.v }); render(); break;
+    case 'print-pref-width': printer.setPrefs({ width: +el.dataset.v }); render(); break;
+    case 'print-pref-plain': printer.setPrefs({ plain: el.dataset.v === '1' }); render(); break;
     case 'print-test': testPrint(); break;
     case 'reprint': { const s = state.sales.find(x => x.id === el.dataset.id) || (state.lastSale && state.lastSale.id === el.dataset.id ? state.lastSale : null); if (s) printSale(s, false); break; }
     case 'stats-scope': state.statsScope = el.dataset.id || null; render(); break;

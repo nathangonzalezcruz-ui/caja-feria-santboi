@@ -598,3 +598,4 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 @keyframes wiggle { from { transform: rotate(-0.6deg); } to { transform: rotate(0.6deg); } }
 @media (prefers-reduced-motion: reduce) { .grid.sorting .prod.sortable { animation: none; } }
 .sort-banner .btn { white-space: nowrap; flex: 0 0 auto; } .daybar .btn { white-space: nowrap; }
+.print-sub { margin: 18px 0 2px; font-size: 17px; }
