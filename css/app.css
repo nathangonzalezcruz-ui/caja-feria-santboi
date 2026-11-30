@@ -603,3 +603,11 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 .fiscal-card .fld span { display: block; font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
 .fiscal-card .fld input { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
 .inv-no { display: block; font-size: 14px; font-weight: 600; color: var(--muted); }
+
+/* Producto personalizado */
+.prod.custom-tile { border: 2px dashed var(--ink); background: #fffbea; }
+.prod.custom-tile .pprice { color: var(--muted); font-weight: 600; font-size: 12px; }
+.modal .fld { display: block; margin: 8px 0; text-align: left; }
+.modal .fld span { display: block; font-size: 13px; color: var(--muted); font-weight: 600; margin-bottom: 3px; }
+.modal .fld input { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
+.modal .cu-food { margin: 6px 0; }

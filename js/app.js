@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.23.1 · título grande en el ticket';
+export const APP_VERSION = '0.24.0 · producto personalizado';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -286,6 +286,7 @@ async function confirmSale() {
       components: componentsSnapshot(l.productId), // lo que lleva (si es un combo), tal y como está ahora
       listPriceCents: l.listPriceCents ?? null,   // precio normal de la carta en ese momento
       special: !!l.special, discountCents: l.discountCents || 0,
+      ...(l.custom ? { custom: true, food: !!l.custom.food } : {}),
     })),
     discountCents: o.discountCents || 0,          // total de descuentos (precio normal − precio cobrado)
     totalCents: o.totalCents,                     // ingresos por productos (sin propina)
@@ -303,7 +304,7 @@ async function confirmSale() {
   };
   // Comanda para la pantalla de cocina: solo los productos que son comida
   if (state.kitchen.enabled) {
-    const idx = sale.items.map((it, i) => isFood(it.productId) ? i : -1).filter(i => i >= 0);
+    const idx = sale.items.map((it, i) => itemIsFood(it) ? i : -1).filter(i => i >= 0);
     if (idx.length) sale.kitchen = { lines: idx.map(i => ({ i, done: false })), doneAt: null };
   }
   const wantTicket = state.printing.enabled && ticketWanted(o);
@@ -405,10 +406,11 @@ function isFood(productId, seen = new Set()) {
   seen.add(productId);
   return (p.components || []).some(c => isFood(c.productId, seen));
 }
+function itemIsFood(it) { return it.custom ? !!it.food : isFood(it.productId); }
 function saleNeedsTicket(sale) {
-  return sale.items.some(i => isFood(i.productId) || (i.components || []).some(c => isFood(c.productId)));
+  return sale.items.some(i => itemIsFood(i) || (i.components || []).some(c => isFood(c.productId)));
 }
-function orderHasFood(o) { return o.lines.some(l => isFood(l.productId)); }
+function orderHasFood(o) { return o.lines.some(l => (l.custom ? !!l.custom.food : isFood(l.productId))); }
 /** ¿Se imprime ticket para este pedido? Lo elegido en el cobro manda; si no, «siempre» o «si lleva comida». */
 function ticketWanted(o) {
   const d = state.draft.ticket;
@@ -507,6 +509,43 @@ function renderPrintCard() {
       ${pf.conn === 'bt' && printer.serialSupported() ? '<p class="hint">¿No sale tu impresora en la lista? Algunas solo tienen Bluetooth «clásico»: <button class="link" data-action="print-connect" data-mode="serial">probar con Bluetooth clásico</button> (antes empareja la impresora en los ajustes de Bluetooth de Android; el código suele ser 0000 o 1234).</p>' : ''}
       ${pf.conn === 'bt' ? '<p class="hint">Si se apaga la impresora o se recarga la app, puede que tengas que pulsar «Conectar impresora» otra vez.</p>' : ''}`}` : ''}
     </section>`;
+}
+
+// ---------- Producto personalizado (fuera de carta) ----------
+function openCustom() {
+  const flags = state.printing.enabled || state.kitchen.enabled;
+  state.modal = {
+    title: '✏️ Producto personalizado',
+    html: `<p class="hint">Para algo especial que no está en la carta. Solo se añade a este pedido.</p>
+      <label class="fld"><span>Nombre</span><input id="cu_name" type="text" maxlength="40" placeholder="Ej.: Bocadillo especial" autocomplete="off"></label>
+      <label class="fld"><span>Precio (€) *</span><input id="cu_price" type="text" inputmode="decimal" placeholder="Ej.: 6,50" autocomplete="off"></label>
+      <label class="fld"><span>Cantidad</span><input id="cu_qty" type="text" inputmode="numeric" value="1" autocomplete="off"></label>
+      <label class="fld"><span>Coste por unidad (opcional, para el beneficio)</span><input id="cu_cost" type="text" inputmode="decimal" placeholder="Si no lo sabes, déjalo vacío" autocomplete="off"></label>
+      ${flags ? '<label class="flag cu-food"><input id="cu_food" type="checkbox"><span>🍔 Es comida (va a cocina y lleva ticket)</span></label>' : ''}
+      <p id="cu_err" class="warn-text" hidden></p>`,
+    confirmLabel: 'Añadir al pedido',
+    onConfirm: addCustom,
+  };
+  render();
+  setTimeout(() => { const i = document.getElementById('cu_name'); if (i) i.focus(); }, 50);
+}
+function addCustom() {
+  const v = id => (document.getElementById(id) || {}).value || '';
+  const err = msg => { const e = document.getElementById('cu_err'); if (e) { e.textContent = msg; e.hidden = false; } };
+  const priceCents = parseEuros(v('cu_price'));
+  if (priceCents === null || priceCents <= 0) { err('Pon un precio válido, por ejemplo 6,50.'); return; }
+  const qty = parseInt(v('cu_qty'), 10);
+  if (!Number.isInteger(qty) || qty < 1 || qty > 99) { err('La cantidad tiene que ser un número entre 1 y 99.'); return; }
+  const costTxt = v('cu_cost').trim();
+  const costCents = costTxt === '' ? null : parseEuros(costTxt);
+  if (costTxt !== '' && costCents === null) { err('El coste no es válido (o déjalo vacío).'); return; }
+  const name = v('cu_name').trim() || 'Producto personalizado';
+  const food = !!(document.getElementById('cu_food') || {}).checked;
+  state.draft.lines.push({ productId: 'custom:' + uuid().slice(0, 8), qty, custom: { name, priceCents, costCents, food } });
+  state.modal = null;
+  saveDraft();
+  render();
+  toast(`Añadido: ${qty} × ${name}`);
 }
 
 // ---------- Datos fiscales (factura simplificada) ----------
@@ -951,6 +990,7 @@ function renderSell() {
     <section class="grid ${sorting ? 'sorting' : ''}" aria-label="Productos" data-sort-list="grid">
       ${sorting ? '<div class="sort-banner"><span>✋ Arrastra los productos para cambiar el orden</span><button class="btn small primary" data-action="sort-grid" data-on="0">Hecho</button></div>' : ''}
       ${buttons || '<p class="empty">No hay productos visibles. Añádelos en Ajustes.</p>'}
+      ${sorting ? '' : '<button class="prod custom-tile" data-action="custom-open"><span class="pname">✏️ Personalizado</span><span class="pprice">Nombre y precio a mano</span></button>'}
     </section>
     <aside class="order" aria-label="Pedido actual">
       <div class="order-head">
@@ -2500,6 +2540,7 @@ async function onClick(e) {
       break;
     }
     case 'pin': pinKey(el.dataset.k); break;
+    case 'custom-open': openCustom(); break;
     case 'sort-grid': state.sortingGrid = el.dataset.on === '1'; render(); break;
     case 'day-open-skip': openDay(true); break;
     case 'code-back': state.codeForm = null; switchBusiness(); break;

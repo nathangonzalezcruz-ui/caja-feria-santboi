@@ -35,7 +35,8 @@ export function priceOrder(lines, products) {
   let units = 0;
   const problems = [];
   const priced = lines.map(l => {
-    const p = byId.get(l.productId);
+    // Producto personalizado (no está en la carta): nombre y precio puestos al cobrar
+    const p = l.custom ? { name: l.custom.name, priceCents: l.custom.priceCents, costCents: l.custom.costCents ?? null } : byId.get(l.productId);
     if (!p) {
       problems.push('Un producto del pedido ya no existe en la carta.');
       return { ...l, name: '(producto eliminado)', unitPriceCents: null, lineTotalCents: null, missing: true };
