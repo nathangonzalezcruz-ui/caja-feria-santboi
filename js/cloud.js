@@ -182,6 +182,13 @@ export function openStore(bizId, { onChange, onError } = {}) {
         return;
       }
       if (key === 'editions') {
+        if (!value || !value.length) {             // borrar todas las ferias archivadas
+          const batch = writeBatch(fs); let ops = 0;
+          for (const id of [...editionMeta.keys()]) { batch.delete(ref('editions', id)); editionMeta.delete(id); ops++; }
+          for (const id of [...editionChunks.keys()]) { batch.delete(ref('editionSales', id)); editionChunks.delete(id); ops++; }
+          if (ops) write(batch.commit(), 'el borrado de ferias archivadas');
+          return;
+        }
         for (const ed of value || []) {
           if (editionMeta.has(ed.id)) continue;
           const { sales: edSales = [], ...meta } = ed;

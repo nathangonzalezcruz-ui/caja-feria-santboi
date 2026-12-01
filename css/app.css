@@ -626,3 +626,4 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 .pick-opt { min-height: 64px; padding: 10px; border-radius: 14px; border: 2px solid var(--line); background: #fff; font-size: 17px; font-weight: 700; }
 .pick-opt.on { border-color: var(--ink); background: #eef6f1; }
 .choice-pick .btn.primary { margin-top: 16px; }
+.danger-card { border-color: #f0c4be; } .wipe-opt { display: flex; margin: 6px 0; width: 100%; }

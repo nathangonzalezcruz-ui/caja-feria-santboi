@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.25.0 · combos con elección';
+export const APP_VERSION = '0.26.0 · borrar datos de prueba';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -1363,6 +1363,12 @@ function renderDataCard() {
         Si no hay cobertura, se guardan en este aparato y se suben solos al volver la conexión. Estado: <strong>${netChipText()}</strong>.</p>
         <button class="btn danger full" data-action="biz-logout">Cerrar sesión de este negocio en este aparato</button>`
       : '<p class="hint">Ahora los datos se guardan solo en este aparato. Descarga el Excel de vez en cuando como copia.</p>'}
+    </section>
+    <section class="card danger-card">
+      <h2>🗑 Borrar datos de prueba</h2>
+      <p class="hint">Para dejar la app limpia antes de empezar de verdad. Se borra para todos los aparatos de este negocio y no se puede deshacer.
+        <strong>No se tocan</strong> la carta, los precios, los combos, los socios ni los ajustes (tickets, cocina, datos fiscales).</p>
+      <button class="btn danger full" data-action="wipe-ask">Borrar datos de prueba…</button>
     </section>`;
 }
 function productStatus(p) {
@@ -2629,6 +2635,7 @@ async function onClick(e) {
     }
     case 'pin': pinKey(el.dataset.k); break;
     case 'custom-open': openCustom(); break;
+    case 'wipe-ask': askWipe(); break;
     case 'pick-opt': state.choicePick.picks[el.dataset.g] = el.dataset.id; render(); break;
     case 'pick-add': pickAdd(); break;
     case 'pick-cancel': state.choicePick = null; render(); break;
@@ -2887,6 +2894,49 @@ function askLogout() {
     onConfirm: async () => { const id = state.business.id; state.modal = null; disconnectCloud(); await cloud.logout(id); switchBusiness(); },
   };
   render();
+}
+
+// ---------- Borrar datos de prueba ----------
+function askWipe() {
+  const n = { sales: state.salesCount, exp: state.expenses.length, days: state.days.length, ed: state.editions.length };
+  const box = (id, label, on) => `<label class="flag wipe-opt"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span>${label}</span></label>`;
+  state.modal = {
+    title: '🗑 Borrar datos de prueba', danger: true, confirmLabel: 'Borrar definitivamente',
+    html: `<p>Elige qué quieres borrar de <strong>${esc(state.business.name)}</strong>:</p>
+      ${box('wp_sales', `Ventas, pedidos y comandas (${n.sales})`, true)}
+      ${box('wp_exp', `Gastos (${n.exp})`, true)}
+      ${box('wp_days', `Jornadas y cierres de caja (${n.days})`, true)}
+      ${box('wp_ed', `Ferias archivadas (${n.ed})`, false)}
+      <p class="hint">También vuelven a empezar el número de pedido y el número de factura (F…-000001).</p>
+      <p class="warn-box">Esto no se puede deshacer y se borra en todos los aparatos. Si quieres guardar algo, descarga antes el Excel.</p>
+      <label class="fld"><span>Escribe <strong>BORRAR</strong> para confirmar</span><input id="wp_confirm" type="text" autocomplete="off" autocapitalize="characters"></label>
+      <p id="wp_err" class="warn-text" hidden></p>`,
+    onConfirm: doWipe,
+  };
+  render();
+}
+async function doWipe() {
+  const chk = id => !!(document.getElementById(id) || {}).checked;
+  const opt = { sales: chk('wp_sales'), exp: chk('wp_exp'), days: chk('wp_days'), ed: chk('wp_ed') };
+  const err = msg => { const e = document.getElementById('wp_err'); if (e) { e.textContent = msg; e.hidden = false; } };
+  if (((document.getElementById('wp_confirm') || {}).value || '').trim().toUpperCase() !== 'BORRAR') { err('Escribe BORRAR para confirmar.'); return; }
+  if (!Object.values(opt).some(Boolean)) { err('Marca al menos una cosa para borrar.'); return; }
+  if (opt.days === false && opt.sales && currentDay()) { /* se puede: la jornada abierta se queda sin ventas */ }
+  try {
+    if (opt.sales) {
+      await db.clearSales();
+      state.sales = []; state.salesCount = 0; state.lastSale = null; state.openSaleId = null;
+      await db.kvSet('orderSeq', null);
+      await db.kvSet('invoiceSeq', null);
+      state.draft = newDraft(); await db.kvSet('draft', state.draft);
+    }
+    if (opt.exp) { state.expenses = []; await db.kvSet('expenses', []); }
+    if (opt.days) { state.days = []; state.dayForm = null; await db.kvSet('days', []); }
+    if (opt.ed) { state.editions = []; await db.kvSet('editions', []); }
+    state.modal = null;
+    render();
+    toast('Datos de prueba borrados.');
+  } catch (e) { err('No se ha podido borrar: ' + e.message); }
 }
 
 // ---------- Cambios que llegan de otros aparatos ----------
