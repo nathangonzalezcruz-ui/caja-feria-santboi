@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.26.0 · borrar datos de prueba';
+export const APP_VERSION = '0.27.0 · avisos de error y diagnóstico';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -134,7 +134,7 @@ function toast(msg, kind = '') {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.className = 'toast'; }, 2600);
 }
-function showError(msg) { toast(msg, 'error'); console.error(msg); }
+function showError(msg) { toast(msg, 'error'); reportError('guardar', msg, null); }
 
 // ---------- Lógica del pedido ----------
 function order() { return priceOrder(state.draft.lines, state.products); }
@@ -459,6 +459,7 @@ async function printSale(sale, auto) {
     if (!auto) toast(`Ticket del pedido ${sale.orderNo ?? ''} impreso.`);
   } catch (err) {
     state.printStatus = { saleId: sale.id, kind: 'error', msg: err.message };
+    reportError('impresora', `No se ha impreso el ticket del pedido ${sale.orderNo ?? ''}: ${err.message}`, err, 'warn');
     if (!auto) toast('No se ha podido imprimir: ' + err.message, 'error');
   }
   render();
@@ -975,7 +976,20 @@ function render() {
   const same = screen === lastScreen;
   const snap = same ? captureScroll(app) : null;
   lastScreen = screen;
-  renderInner(app);
+  try {
+    renderInner(app);
+  } catch (err) {
+    // Si una pantalla falla, no dejar la app en blanco: aviso y botones para seguir
+    reportError('app', 'Una pantalla de la app ha fallado', err);
+    app.innerHTML = `<div class="fatal"><h1>⚠ Esta pantalla ha fallado</h1>
+      <p>Los datos están guardados. Prueba a volver a la pantalla de vender o recarga la app.</p>
+      <p class="btn-row"><button class="btn primary" onclick="location.reload()">Recargar la app</button>
+      <button class="btn" id="errBackSell">Ir a Vender</button></p>
+      <pre class="err-detail">${esc(String(err && (err.stack || err.message) || err))}</pre></div>`;
+    const bk = document.getElementById('errBackSell');
+    if (bk) bk.onclick = () => { state.view = 'sell'; state.modal = null; state.openSaleId = null; render(); };
+    return;
+  }
   if (snap) restoreScroll(app, snap);
   else window.scrollTo(0, 0);   // pantalla nueva: arriba
 }
@@ -1364,6 +1378,7 @@ function renderDataCard() {
         <button class="btn danger full" data-action="biz-logout">Cerrar sesión de este negocio en este aparato</button>`
       : '<p class="hint">Ahora los datos se guardan solo en este aparato. Descarga el Excel de vez en cuando como copia.</p>'}
     </section>
+    ${renderHealthCard()}
     <section class="card danger-card">
       <h2>🗑 Borrar datos de prueba</h2>
       <p class="hint">Para dejar la app limpia antes de empezar de verdad. Se borra para todos los aparatos de este negocio y no se puede deshacer.
@@ -2636,6 +2651,9 @@ async function onClick(e) {
     case 'pin': pinKey(el.dataset.k); break;
     case 'custom-open': openCustom(); break;
     case 'wipe-ask': askWipe(); break;
+    case 'err-clear': try { localStorage.removeItem(ERR_KEY); } catch { /* nada */ } alerts.clear(); drawAlerts(); render(); break;
+    case 'err-copy': { const t = errLog().map(e => `${e.at} · ${e.kind} · ${e.text}\n${e.detail}\n${e.version} · ${e.ua}`).join('\n\n'); try { await navigator.clipboard.writeText(t); toast('Errores copiados: pégalos en un mensaje.'); } catch { toast('No se ha podido copiar. Haz una captura de pantalla.', 'error'); } break; }
+    case 'health-test': reportError('prueba', 'Esto es un aviso de prueba: así se verá si algo falla.', new Error('Prueba del sistema de avisos'), 'warn'); break;
     case 'pick-opt': state.choicePick.picks[el.dataset.g] = el.dataset.id; render(); break;
     case 'pick-add': pickAdd(); break;
     case 'pick-cancel': state.choicePick = null; render(); break;
@@ -2826,7 +2844,7 @@ async function openBusiness(id) {
 function connectCloud(b) {
   const store = cloud.openStore(b.id, {
     onChange: () => scheduleRemoteRefresh(),
-    onError: msg => toast(msg, 'error'),
+    onError: e => reportCloudError(e),
   });
   db.setRemote(store, cloud.SHARED_KEYS);
 }
@@ -2894,6 +2912,133 @@ function askLogout() {
     onConfirm: async () => { const id = state.business.id; state.modal = null; disconnectCloud(); await cloud.logout(id); switchBusiness(); },
   };
   render();
+}
+
+// ---------- Avisos de error y diagnóstico ----------
+// Barra de avisos fija arriba (fuera de la app, para que se vea aunque una pantalla falle).
+const ERR_KEY = 'caja-errores';
+const alerts = new Map();           // id → { level: 'error'|'warn', text, detail }
+function errLog() { try { return JSON.parse(localStorage.getItem(ERR_KEY) || '[]'); } catch { return []; } }
+function reportError(kind, text, err, level = 'error') {
+  const detail = err ? String(err.code ? `[${err.code}] ` : '') + String(err.stack || err.message || err) : '';
+  const entry = { id: 'e-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), at: new Date().toISOString(), kind, text, detail: detail.slice(0, 1500),
+    version: APP_VERSION, business: state.business ? state.business.id : null, view: state.view, online: navigator.onLine, ua: navigator.userAgent.slice(0, 160) };
+  const log = [entry, ...errLog()].slice(0, 40);
+  try { localStorage.setItem(ERR_KEY, JSON.stringify(log)); } catch { /* sin almacenamiento */ }
+  const r = db.getRemote(); if (r && r.logError) r.logError(entry);
+  showAlert('err-' + kind, level, text, detail);
+  console.error('[Caja]', text, err);
+}
+function showAlert(id, level, text, detail = '') { alerts.set(id, { level, text, detail }); drawAlerts(); }
+function clearAlert(id) { if (alerts.delete(id)) drawAlerts(); }
+function drawAlerts() {
+  let bar = document.getElementById('alertBar');
+  if (!bar) { bar = document.createElement('div'); bar.id = 'alertBar'; bar.setAttribute('role', 'alert'); document.body.prepend(bar); }
+  bar.innerHTML = [...alerts.entries()].map(([id, a]) => `
+    <div class="alert ${a.level}">
+      <span class="alert-text">${a.level === 'error' ? '⚠' : 'ℹ'} ${esc(a.text)}</span>
+      ${a.detail ? `<button class="alert-btn" data-alert-detail="${esc(id)}">Detalle</button>` : ''}
+      <button class="alert-btn" data-alert-close="${esc(id)}" aria-label="Cerrar aviso">✕</button>
+    </div>`).join('');
+  // Deja hueco arriba para que el aviso no tape las pestañas ni los botones
+  document.documentElement.style.setProperty('--alert-h', bar.offsetHeight + 'px');
+}
+document.addEventListener('click', e => {
+  const c = e.target.closest('[data-alert-close]'); if (c) { clearAlert(c.dataset.alertClose); return; }
+  const d = e.target.closest('[data-alert-detail]');
+  if (d) {
+    const a = alerts.get(d.dataset.alertDetail); if (!a) return;
+    state.modal = { title: 'Detalle del error', html: `<p>${esc(a.text)}</p><pre class="err-detail">${esc(a.detail)}</pre><p class="hint">Si se repite, haz una captura de esto y mándasela a quien mantiene la app. También queda guardado en Ajustes → Datos → Estado de la app.</p>`,
+      confirmLabel: 'Cerrar', noCancel: true, onConfirm: () => { state.modal = null; render(); } };
+    render();
+  }
+});
+/** Traduce los fallos de la nube a algo entendible y qué hacer. */
+function reportCloudError(e) {
+  const code = String(e.code || '');
+  let text;
+  if (code.includes('permission-denied') || code.includes('unauthenticated')) text = 'La nube no deja guardar: puede que se haya cerrado la sesión de este negocio. Ve a Ajustes → Datos, cierra sesión y vuelve a poner el código.';
+  else if (code.includes('resource-exhausted')) text = 'Se ha superado el límite gratuito diario de la nube. Seguid cobrando: todo se guarda en este aparato y se subirá cuando se renueve el límite.';
+  else if (code.includes('unavailable') || code.includes('deadline')) text = 'No hay conexión con la nube. Seguid cobrando: se guarda en este aparato y se subirá al volver la conexión.';
+  else text = `Problema con la nube al ${e.where || 'sincronizar'}. Seguid cobrando: se guarda en este aparato.`;
+  reportError('nube', text, e, code.includes('unavailable') ? 'warn' : 'error');
+}
+window.addEventListener('error', ev => {
+  if (!ev.error && /ResizeObserver|Script error/.test(ev.message || '')) return;   // avisos sin importancia del navegador
+  reportError('app', 'Ha fallado algo en la app. Si no responde, recárgala: los datos están guardados.', ev.error || ev.message);
+});
+window.addEventListener('unhandledrejection', ev => {
+  reportError('app', 'Ha fallado una operación de la app. Si algo no se ha guardado, repítelo.', ev.reason);
+});
+// Vigilancia continua: conexión, cambios sin subir, jornadas duplicadas.
+let offlineSince = null, pendingSince = null;
+function healthCheck() {
+  const now = Date.now();
+  if (!navigator.onLine) {
+    offlineSince = offlineSince || now;
+    if (now - offlineSince >= 10000) showAlert('offline', 'warn', 'Sin conexión a internet. Seguid cobrando: todo se guarda en este aparato y se subirá solo al volver la conexión.');
+  } else { offlineSince = null; clearAlert('offline'); }
+  const r = db.getRemote();
+  if (r && r.hasPending() && navigator.onLine) {
+    pendingSince = pendingSince || now;
+    const min = Math.floor((now - pendingSince) / 60000);
+    if (min >= 2) showAlert('pending', 'error', `Hay cambios sin subir a la nube desde hace ${min} min aunque hay internet. Los demás aparatos no los ven. Comprueba la conexión (prueba a abrir otra web) o recarga la app.`);
+  } else { pendingSince = null; clearAlert('pending'); }
+  if (state.ready) {
+    const open = (state.days || []).filter(d => !d.closedAt);
+    if (open.length > 1) showAlert('days2', 'error', `Hay ${open.length} jornadas abiertas a la vez (seguramente se abrió el día en dos aparatos). Cierra la que sobre en Vender → Finalizar día.`);
+    else clearAlert('days2');
+  }
+}
+setInterval(healthCheck, 5000);
+window.addEventListener('online', healthCheck); window.addEventListener('offline', () => { healthCheck(); setTimeout(healthCheck, 10500); });
+// Aviso cuando hay una versión nueva de la app
+if ('serviceWorker' in navigator) {
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController) showAlert('update', 'warn', 'Hay una versión nueva de la app. Recarga cuando no estés cobrando (cierra y vuelve a abrir la app).');
+    hadController = true;
+  });
+}
+/** Comprobaciones de los datos para la tarjeta de estado. */
+function dataChecks() {
+  const out = [];
+  const today = dayKey(new Date().toISOString());
+  const todays = state.sales.filter(s => dayKey(s.createdAt) === today);
+  const dupOrder = todays.map(s => s.orderNo).filter((n, i, a) => n && a.indexOf(n) !== i);
+  if (dupOrder.length) out.push(`Números de pedido repetidos hoy: ${[...new Set(dupOrder)].join(', ')} (se cobró a la vez en dos aparatos). No afecta al dinero.`);
+  const inv = state.sales.map(s => s.invoiceNo).filter(Boolean);
+  const dupInv = inv.filter((n, i, a) => a.indexOf(n) !== i);
+  if (dupInv.length) out.push(`Números de factura repetidos: ${[...new Set(dupInv)].join(', ')}. Para evitarlo, que cobre un solo aparato.`);
+  const open = (state.days || []).filter(d => !d.closedAt);
+  if (open.length > 1) out.push(`Hay ${open.length} jornadas abiertas a la vez.`);
+  const noPrice = state.products.filter(p => p.visible && p.priceCents === null).length;
+  if (noPrice) out.push(`${noPrice} producto(s) visibles sin precio: no se pueden vender.`);
+  if (state.printing.enabled && !state.products.some(p => isFood(p.id))) out.push('Tickets activados pero ningún producto marcado como comida: no se imprimirá ningún ticket.');
+  return out;
+}
+function renderHealthCard() {
+  const r = db.getRemote();
+  const pf = printer.getPrefs();
+  const log = errLog();
+  const checks = state.salesLoaded ? dataChecks() : [];
+  const row = (label, value, ok) => `<li><span>${label}</span><strong class="${ok === false ? 'bad' : ok ? 'good' : ''}">${value}</strong></li>`;
+  return `
+    <section class="card health-card">
+      <h2>🩺 Estado de la app</h2>
+      <ul class="health">
+        ${row('Versión', esc(APP_VERSION))}
+        ${row('Internet', navigator.onLine ? 'Conectado' : 'Sin conexión', navigator.onLine)}
+        ${r ? row('Nube', r.hasPending() ? 'Subiendo cambios…' : 'Todo subido ✓', !r.hasPending()) : row('Nube', CLOUD ? 'No conectada' : 'Solo este aparato (demo)', CLOUD ? false : undefined)}
+        ${state.printing.enabled ? row('Impresora de este aparato', !pf.hasPrinter ? 'Este aparato no imprime' : printer.isConnected() ? esc(printer.printerName()) + ' ✓' : 'Desconectada', !pf.hasPrinter ? undefined : printer.isConnected()) : ''}
+        ${row('Hora de este aparato', esc(fullLabel(new Date().toISOString())))}
+      </ul>
+      ${checks.length ? `<p class="sub-q"><strong>Revisar:</strong></p><ul class="checks">${checks.map(c => `<li>⚠ ${esc(c)}</li>`).join('')}</ul>` : (state.salesLoaded ? '<p class="hint">✓ No se ha encontrado ningún problema en los datos.</p>' : '')}
+      <p class="sub-q"><strong>Últimos errores</strong> ${log.length ? `(${log.length})` : ''}</p>
+      ${log.length ? `<ul class="errlog">${log.slice(0, 10).map(e => `<li><span>${esc(fullLabel(e.at))}</span> ${esc(e.text)}${e.detail ? `<small>${esc(e.detail.split('\n')[0].slice(0, 140))}</small>` : ''}</li>`).join('')}</ul>
+        <div class="btn-row"><button class="btn" data-action="err-copy">Copiar errores</button><button class="btn" data-action="err-clear">Borrar la lista</button></div>` : '<p class="hint">Ninguno. Si algo falla, saldrá un aviso arriba y quedará apuntado aquí.</p>'}
+      <button class="btn full" data-action="health-test">Probar el aviso de error</button>
+    </section>`;
 }
 
 // ---------- Borrar datos de prueba ----------

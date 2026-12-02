@@ -102,7 +102,7 @@ export function openStore(bizId, { onChange, onError } = {}) {
   let resolveReady; const readyP = new Promise(r => { resolveReady = r; });
   const markReady = k => { ready[k] = true; if (Object.values(ready).every(Boolean)) resolveReady(); };
   const changed = kind => { if (Object.values(ready).every(Boolean)) onChange && onChange(kind); };
-  const fail = (what) => err => onError && onError(`${what}: ${err.message || err.code}`);
+  const fail = (what) => err => onError && onError({ where: 'leer ' + what, code: err.code || '', message: err.message || String(err) });
   const col = name => collection(fs, ...base, name);
   const ref = (name, id) => doc(fs, ...base, name, id);
 
@@ -130,7 +130,7 @@ export function openStore(bizId, { onChange, onError } = {}) {
   ];
 
   // Escribir sin esperar al servidor: sin cobertura la escritura queda guardada y se sube después.
-  const write = (p, what) => { p.catch(err => onError && onError(`No se ha podido subir ${what}: ${err.message || err.code}`)); };
+  const write = (p, what) => { p.catch(err => onError && onError({ where: 'subir ' + what, code: err.code || '', message: err.message || String(err) })); };
 
   function listValue(name) {
     const sortKey = name === 'days' ? 'openedAt' : 'createdAt';
@@ -208,6 +208,9 @@ export function openStore(bizId, { onChange, onError } = {}) {
       write(setDoc(ref('kv', key), { v: strip(value), updatedAt: new Date().toISOString() }), 'los ajustes');
     },
 
+    /** Guarda un error en la nube para poder revisarlo después (no bloquea nada). */
+    logError(entry) { setDoc(ref('errors', entry.id), strip(entry)).catch(() => { /* si falla, se queda solo en el aparato */ }); },
+    pendingSince: null,
     getAllSales() { return [...sales.values()].map(clone); },
     countSales() { return sales.size; },
     hasSale(id) { return sales.has(id); },
