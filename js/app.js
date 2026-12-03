@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.27.0 · avisos de error y diagnóstico';
+export const APP_VERSION = '0.28.0 · al recargar vuelve a ventas';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2829,6 +2829,7 @@ async function openBusiness(id) {
   const b = state.businesses.find(x => x.id === id); if (!b) return;
   resetBusinessState();
   state.business = b;
+  rememberBusiness(b.id);
   db.setDbName(b.dbName);
   render();
   if (CLOUD) {
@@ -3116,7 +3117,11 @@ function safeRender() {
 document.addEventListener('focusout', () => { if (renderPending) { renderPending = false; setTimeout(() => { const a = document.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { renderPending = true; return; } render(); }, 0); } });
 setInterval(() => { const r = db.getRemote(); if (r) { const p = r.hasPending(); if (p !== state.syncPending) { state.syncPending = p; updateNetChip(); } } }, 1500);
 
+// Último negocio abierto en este aparato: al recargar se vuelve directo a él (a la pantalla de vender)
+const LAST_BIZ = 'caja-ultimo-negocio';
+function rememberBusiness(id) { try { id ? localStorage.setItem(LAST_BIZ, id) : localStorage.removeItem(LAST_BIZ); } catch { /* nada */ } }
 function switchBusiness() {
+  rememberBusiness(null);
   state.business = null;
   resetBusinessState();
   disconnectCloud();
@@ -3189,7 +3194,10 @@ async function start() {
   const reg = db.registryGet();
   state.businesses = reg && Array.isArray(reg.businesses) && reg.businesses.length ? reg.businesses : DEFAULT_BUSINESSES();
   if (!reg) saveRegistry();
-  render();
+  // Al recargar: entrar directamente en el último negocio usado en este aparato
+  let last = null; try { last = localStorage.getItem(LAST_BIZ); } catch { /* nada */ }
+  if (last && !/[?&]elegir\b/.test(location.search) && state.businesses.some(b => b.id === last)) openBusiness(last);
+  else render();
   if (CLOUD) {
     try {
       await loadCloud();
