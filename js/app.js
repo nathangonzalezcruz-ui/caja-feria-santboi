@@ -1610,8 +1610,8 @@ function renderDayBar() {
   return `
   <div class="daybar">
     <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} ${locked() ? '' : ` · caja inicial <strong>${openingLabel(d)}</strong>`}</span>
-    ${state.sortingGrid ? '' : '<button class="btn small" data-action="sort-grid" data-on="1">↕ Ordenar</button>'}
-    <button class="btn small dark" data-action="day-close-start">Finalizar día</button>
+    ${locked() ? '' : `${state.sortingGrid ? '' : '<button class="btn small" data-action="sort-grid" data-on="1">↕ Ordenar</button>'}
+    <button class="btn small dark" data-action="day-close-start">Finalizar día</button>`}
   </div>`;
 }
 
@@ -2853,7 +2853,7 @@ async function onClick(e) {
     case 'cg-add': syncGroupLabels(); state.compEdit.groups.push({ id: 'g' + uuid().slice(0, 6), label: '', opts: [] }); render(); break;
     case 'cg-del': syncGroupLabels(); state.compEdit.groups = state.compEdit.groups.filter(g => g.id !== el.dataset.g); render(); break;
     case 'cg-opt': { syncGroupLabels(); const g = state.compEdit.groups.find(x => x.id === el.dataset.g); if (g) { const id = el.dataset.id; g.opts = g.opts.includes(id) ? g.opts.filter(x => x !== id) : [...g.opts, id]; } render(); break; }
-    case 'sort-grid': state.sortingGrid = el.dataset.on === '1'; render(); break;
+    case 'sort-grid': if (locked()) { state.sortingGrid = false; render(); break; } state.sortingGrid = el.dataset.on === '1'; render(); break;
     case 'day-open-skip': openDay(true); break;
     case 'code-back': state.codeForm = null; switchBusiness(); break;
     case 'code-mode': state.codeForm = { mode: el.dataset.m, text: '', first: null, error: null, busy: false }; render(); break;
@@ -2885,7 +2885,7 @@ async function onClick(e) {
     case 'exp-edit-cancel': state.expenseEdit = null; render(); break;
     case 'partner-detail': state.partnerDetail = el.dataset.id; render(); break;
     case 'partner-detail-close': state.partnerDetail = null; render(); break;
-    case 'day-close-start': if (locked()) { askPin(() => startCloseDay()); break; } startCloseDay(); break;
+    case 'day-close-start': if (locked()) break; startCloseDay(); break;
     case 'unlock': askPin(() => { toast(`${currentProfile().name}: ya puedes verlo todo.`); render(); }); break;
     case 'change-profile': changeProfile(); break;
     case 'pick-profile': pickProfile(el.dataset.id); break;
