@@ -178,12 +178,13 @@ export function buildWorkbook(ExcelJS, data) {
     { key: 'items', header: 'Productos', width: 50 },
     { key: 'voidedAt', header: 'Anulada el', width: 16, fmt: 'dd/mm/yyyy hh:mm' },
     { key: 'voidReason', header: 'Motivo anulación', width: 30 },
+    { key: 'by', header: 'Cobrado por', width: 14 },
     { key: 'fullId', header: 'Identificador completo', width: 38 },
   ], sorted.map(s => {
     const d = madrid(s.createdAt);
     const isVoid = s.status === 'void';
     return {
-      id: s.id.slice(0, 8).toUpperCase(), orderNo: s.orderNo ?? null, invoiceNo: s.invoiceNo || '', date: dayOnly(s.createdAt), time: d, day: s.dayId ? dayIndex.get(s.dayId) || '' : '',
+      id: s.id.slice(0, 8).toUpperCase(), orderNo: s.orderNo ?? null, invoiceNo: s.invoiceNo || '', by: s.by || '', date: dayOnly(s.createdAt), time: d, day: s.dayId ? dayIndex.get(s.dayId) || '' : '',
       status: isVoid ? 'ANULADA' : 'Válida', method: s.method === 'split' ? `Dividida (${s.payments.length})` : methodLabel(s.method),
       // Las anuladas se muestran con importe 0 en las columnas que suman, para que los totales sean correctos.
       total: isVoid ? 0 : eur(s.totalCents), tip: isVoid ? 0 : eur(s.tipCents || 0),

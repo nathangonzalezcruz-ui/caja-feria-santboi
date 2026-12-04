@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.28.0 · al recargar vuelve a ventas';
+export const APP_VERSION = '0.29.0 · perfiles (caja y encargado)';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -292,6 +292,7 @@ async function confirmSale() {
     id: state.draft.saleId || uuid(),
     createdAt: nowIso,
     orderNo,
+    ...(profilesOn() && currentProfile() ? { by: currentProfile().name } : {}),
     ...(invoice ? { invoiceNo: invoice.no, invoiceYear: invoice.year, invoiceSeq: invoice.n,
       fiscal: { name: state.fiscal.name, nif: state.fiscal.nif, address: state.fiscal.address || '', tradeName: state.fiscal.tradeName || '', vatBp: state.fiscal.vatBp } } : {}),
     items: o.lines.map(l => ({
@@ -607,6 +608,194 @@ function addCustom() {
   saveDraft();
   render();
   toast(`Añadido: ${qty} × ${name}`);
+}
+
+// ---------- Perfiles: Caja (reducido) y Encargado (con contraseña, lo ve todo) ----------
+// Sin perfiles activados la app va como siempre. Con perfiles, al abrir se elige quién está;
+// los de tipo caja solo pueden vender, ver las 5 últimas ventas y la cocina.
+const LOCKED_VIEWS = ['sell', 'recent', 'kitchen'];
+function profilesOn() { return (state.profiles || []).some(p => p.role === 'encargado' && p.hash); }
+function currentProfile() { return (state.profiles || []).find(p => p.id === state.profileId) || null; }
+function locked() { if (!profilesOn()) return false; const c = currentProfile(); return !c || c.role !== 'encargado'; }
+function needPick() { return profilesOn() && !currentProfile() && !state.kitchenOnly; }
+async function hashPin(pin, salt) {
+  const data = new TextEncoder().encode(salt + ':' + pin);
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function saveProfiles() { await db.kvSet('profiles', state.profiles); }
+let pinFails = 0, pinBlockedUntil = 0;
+/** Pide la contraseña de un encargado (cualquiera, o uno concreto) y pasa a su perfil. */
+function askPin(then, target = null) { state.pinPad = { mode: 'unlock', text: '', error: null, then, target }; render(); }
+function renderProfilePick() {
+  const ps = state.profiles;
+  return `
+  <div class="profile-pick">
+    <h1>${esc(state.business.name)}</h1>
+    <h2>¿Quién está en la caja?</h2>
+    <div class="profile-grid">
+      ${ps.map(p => `<button class="profile-btn ${p.role}" data-action="pick-profile" data-id="${esc(p.id)}">
+        <span class="p-icon">${p.role === 'encargado' ? '🔒' : '🧑'}</span>
+        <span class="p-name">${esc(p.name)}</span>
+        <span class="p-role">${p.role === 'encargado' ? 'Lo ve todo · con contraseña' : 'Solo vender'}</span>
+      </button>`).join('')}
+    </div>
+  </div>
+  ${state.pinPad ? renderPinPad() : ''}
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
+}
+function renderPinPad() {
+  const pp = state.pinPad;
+  const tp = pp.target ? state.profiles.find(p => p.id === pp.target) : null;
+  const title = pp.mode === 'unlock' ? `🔒 ${tp ? esc(tp.name) : 'Contraseña de encargado'}`
+    : pp.first === null ? `Contraseña para ${esc(pp.name || 'el encargado')}` : 'Repite la contraseña';
+  const hint = pp.mode === 'unlock' ? (tp ? 'Escribe tu contraseña.' : 'Hace falta un perfil de encargado para ver el historial, los datos y los ajustes, o para cerrar el día.')
+    : pp.first === null ? '4 cifras. Distinta del código del negocio.' : 'Escríbela otra vez para comprobarla.';
+  const dots = Array.from({ length: 4 }, (_, i) => `<span class="pin-dot ${i < pp.text.length ? 'on' : ''}"></span>`).join('');
+  return `
+  <div class="overlay edit-layer">
+    <div class="detail pin-modal" role="dialog" aria-label="Contraseña">
+      <h2>${title}</h2>
+      <p class="hint">${hint}</p>
+      <div class="pin-dots">${dots}</div>
+      ${pp.error ? `<p class="warn-text">${esc(pp.error)}</p>` : ''}
+      <div class="keypad pinpad">
+        ${['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(k => `<button class="key" data-action="pinpad" data-k="${k}">${k}</button>`).join('')}
+        <button class="key fn" data-action="pinpad" data-k="clear">Borrar</button>
+        <button class="key" data-action="pinpad" data-k="0">0</button>
+        <button class="key fn" data-action="pinpad" data-k="back" aria-label="Borrar último">⌫</button>
+      </div>
+      <button class="btn full" data-action="pinpad-cancel">Cancelar</button>
+    </div>
+  </div>`;
+}
+async function pinPadKey(k) {
+  const pp = state.pinPad; if (!pp) return;
+  if (k === 'clear') pp.text = ''; else if (k === 'back') pp.text = pp.text.slice(0, -1); else if (pp.text.length < 4) pp.text += k;
+  pp.error = null;
+  if (pp.text.length < 4) { render(); return; }
+  if (pp.mode === 'set') {
+    if (pp.first === null) { pp.first = pp.text; pp.text = ''; render(); return; }
+    if (pp.first !== pp.text) { pp.first = null; pp.text = ''; pp.error = 'No coinciden. Empieza otra vez.'; render(); return; }
+    const salt = uuid(), hash = await hashPin(pp.text, salt);
+    const then = pp.then; state.pinPad = null;
+    await then(salt, hash);
+    return;
+  }
+  if (Date.now() < pinBlockedUntil) { pp.text = ''; pp.error = `Demasiados intentos. Espera ${Math.ceil((pinBlockedUntil - Date.now()) / 1000)} s.`; render(); return; }
+  const cands = state.profiles.filter(p => p.role === 'encargado' && p.hash && (!pp.target || p.id === pp.target));
+  let match = null;
+  for (const c of cands) if ((await hashPin(pp.text, c.salt)) === c.hash) { match = c; break; }
+  if (!match) {
+    pinFails += 1; pp.text = '';
+    if (pinFails >= 5) { pinBlockedUntil = Date.now() + 30000; pinFails = 0; pp.error = 'Contraseña incorrecta. Demasiados intentos: espera 30 s.'; }
+    else pp.error = 'Contraseña incorrecta.';
+    render(); return;
+  }
+  pinFails = 0;
+  state.profileId = match.id;
+  const then = pp.then; state.pinPad = null;
+  if (then) then(); else render();
+}
+function pickProfile(id) {
+  const p = state.profiles.find(x => x.id === id); if (!p) return;
+  if (p.role === 'encargado') { askPin(() => { state.view = 'sell'; render(); toast(`Hola, ${p.name}. Ves todo.`); }, p.id); return; }
+  state.profileId = p.id; state.view = 'sell'; render(); toast(`Hola, ${p.name}.`);
+}
+function changeProfile() { state.profileId = null; state.view = 'sell'; state.openSaleId = null; state.sheetOpen = false; render(); }
+/** Formulario de perfil (nuevo o editar). */
+function askProfileForm(existing = null, first = false) {
+  const p = existing || { name: first ? 'Encargado' : '', role: first ? 'encargado' : 'caja' };
+  state.modal = { title: first ? 'Activar perfiles' : existing ? 'Editar perfil' : 'Nuevo perfil', confirmLabel: existing ? 'Guardar' : 'Siguiente',
+    html: `${first ? '<p>Primero crea tu perfil de <strong>encargado</strong> (con contraseña). Después se crea uno de <strong>Caja</strong> sin contraseña; puedes añadir más.</p>' : ''}
+      <label class="field"><span>Nombre</span><input id="profName" maxlength="24" value="${esc(p.name)}" autocomplete="off"></label>
+      ${first ? '' : `<fieldset class="field"><legend>Tipo</legend>
+        <label class="radio"><input type="radio" name="profRole" value="caja" ${p.role === 'caja' ? 'checked' : ''}> 🧑 Caja: solo vender y las 5 últimas ventas</label>
+        <label class="radio"><input type="radio" name="profRole" value="encargado" ${p.role === 'encargado' ? 'checked' : ''}> 🔒 Encargado: lo ve todo, con contraseña</label>
+      </fieldset>`}
+      <p id="profErr" class="warn-text"></p>`,
+    onConfirm: async () => {
+      const name = (document.getElementById('profName').value || '').trim();
+      const role = first ? 'encargado' : (document.querySelector('input[name=profRole]:checked') || {}).value || 'caja';
+      const err = document.getElementById('profErr');
+      if (!name) { err.textContent = 'Pon un nombre.'; return; }
+      if (state.profiles.some(x => x.name.toLowerCase() === name.toLowerCase() && (!existing || x.id !== existing.id))) { err.textContent = 'Ya hay un perfil con ese nombre.'; return; }
+      if (existing && existing.role === 'encargado' && role === 'caja' && state.profiles.filter(x => x.role === 'encargado').length === 1) { err.textContent = 'Tiene que quedar al menos un encargado.'; return; }
+      state.modal = null;
+      const finish = async (salt, hash) => {
+        if (existing) {
+          Object.assign(existing, { name, role }, role === 'encargado' ? (salt ? { salt, hash } : {}) : { salt: undefined, hash: undefined });
+          if (role === 'caja') { delete existing.salt; delete existing.hash; }
+        } else {
+          const np = { id: uuid(), name, role, ...(salt ? { salt, hash } : {}) };
+          state.profiles.push(np);
+          if (first) { state.profiles.push({ id: uuid(), name: 'Caja', role: 'caja' }); state.profileId = np.id; }
+        }
+        await saveProfiles(); render();
+        toast(first ? 'Perfiles activados. Al abrir la app se elegirá quién está.' : 'Perfil guardado.');
+      };
+      const needsPin = role === 'encargado' && !(existing && existing.role === 'encargado' && existing.hash);
+      if (needsPin) { state.pinPad = { mode: 'set', text: '', first: null, error: null, name, then: finish }; render(); }
+      else await finish();
+    } };
+  render();
+  setTimeout(() => { const i = document.getElementById('profName'); if (i) i.focus(); }, 30);
+}
+function askProfilePin(id) {
+  const p = state.profiles.find(x => x.id === id); if (!p) return;
+  state.pinPad = { mode: 'set', text: '', first: null, error: null, name: p.name,
+    then: async (salt, hash) => { p.salt = salt; p.hash = hash; await saveProfiles(); render(); toast('Contraseña cambiada.'); } };
+  render();
+}
+function askProfileDelete(id) {
+  const p = state.profiles.find(x => x.id === id); if (!p) return;
+  if (p.role === 'encargado' && state.profiles.filter(x => x.role === 'encargado').length === 1) { toast('Tiene que quedar al menos un encargado. Para quitarlo todo, usa «Desactivar perfiles».'); return; }
+  state.modal = { title: `Eliminar el perfil «${p.name}»`, danger: true, confirmLabel: 'Eliminar',
+    html: '<p>Las ventas que ya hizo se quedan igual.</p>',
+    onConfirm: async () => { state.profiles = state.profiles.filter(x => x.id !== id); if (state.profileId === id) state.profileId = null; await saveProfiles(); state.modal = null; render(); toast('Perfil eliminado.'); } };
+  render();
+}
+function askProfilesOff() {
+  state.modal = { title: 'Desactivar perfiles', danger: true, confirmLabel: 'Desactivar',
+    html: '<p>Se borran todos los perfiles y sus contraseñas. Cualquiera que abra la app podrá ver el historial, los datos y los ajustes.</p>',
+    onConfirm: async () => { state.profiles = []; state.profileId = null; await saveProfiles(); state.modal = null; render(); toast('Perfiles desactivados.'); } };
+  render();
+}
+function renderProfilesCard() {
+  const on = profilesOn();
+  return `
+    <section class="card admin-card">
+      <h2>👥 Perfiles</h2>
+      <p class="hint">Para que quien cobra no vea ni cambie nada. Al abrir la app se elige el perfil.
+        <strong>Caja</strong>: solo vender, ver las 5 últimas ventas (para anular o reimprimir) y la cocina.
+        <strong>Encargado</strong>: lo ve todo, con su contraseña. Al recargar la app se vuelve a elegir el perfil.</p>
+      ${on ? `<ul class="profile-list">${state.profiles.map(p => `
+        <li><span class="p-icon">${p.role === 'encargado' ? '🔒' : '🧑'}</span>
+          <span class="p-name">${esc(p.name)}${p.id === state.profileId ? ' <small>(tú)</small>' : ''}<small class="p-role">${p.role === 'encargado' ? 'Encargado' : 'Caja'}</small></span>
+          <span class="p-acts">
+            <button class="btn small" data-action="prof-edit" data-id="${esc(p.id)}">Editar</button>
+            ${p.role === 'encargado' ? `<button class="btn small" data-action="prof-pin" data-id="${esc(p.id)}">Contraseña</button>` : ''}
+            <button class="btn small danger" data-action="prof-del" data-id="${esc(p.id)}" aria-label="Eliminar ${esc(p.name)}">✕</button>
+          </span></li>`).join('')}</ul>
+        <div class="btn-row"><button class="btn primary" data-action="prof-add">+ Añadir perfil</button><button class="btn danger" data-action="prof-off">Desactivar perfiles</button></div>`
+      : '<button class="btn primary full" data-action="prof-first">Activar perfiles</button>'}
+    </section>`;
+}
+/** Últimas 5 ventas (modo caja): para corregir un error al momento. */
+function renderRecent() {
+  if (!state.salesLoaded) return '<div class="loading">Cargando…</div>';
+  const last = [...state.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+  return `
+  <div class="recent">
+    <h2>Últimas ventas</h2>
+    <p class="hint">Toca una venta para anularla o volver a imprimir el ticket. Si te has equivocado, anúlala y vuelve a cobrarla bien.</p>
+    ${last.length ? `<ul class="sales">${last.map(s => `
+      <li><button class="sale-row ${s.status === 'void' ? 'void' : ''}" data-action="open-sale" data-id="${esc(s.id)}">
+        <span class="s-time">${s.orderNo ? `<b class="s-no">#${s.orderNo}</b> ` : ''}${timeLabel(s.createdAt)}</span>
+        <span class="s-items">${esc(s.items.map(i => `${i.qty}× ${i.name}`).join(', '))}</span>
+        <span class="s-total">${s.status === 'void' ? 'ANULADA' : formatEuros(s.totalCents)}</span>
+      </button></li>`).join('')}</ul>` : '<p class="empty">Todavía no hay ventas.</p>'}
+  </div>`;
 }
 
 // ---------- Datos fiscales (factura simplificada) ----------
@@ -998,10 +1187,11 @@ function renderInner(app) {
   if (!state.business) { app.innerHTML = renderChooser(); return; }
   if (state.codeForm) { app.innerHTML = renderCodeScreen(); return; }
   if (!state.ready) { app.innerHTML = '<div class="loading">Cargando…</div>'; return; }
+  if (needPick()) { app.innerHTML = renderProfilePick(); return; }
   app.innerHTML = `
     ${window.__CAJA_PREVIEW ? `<div class="preview-bar">Vista previa · ${db.memoryMode ? '<strong>no se guarda: se pierde al recargar</strong>' : 'datos solo en este navegador'}</div>` : ''}
     ${state.kitchenOnly ? '' : renderHeader()}
-    <main>${state.view === 'kitchen' ? renderKitchen() : state.view === 'settings' ? renderSettings() : state.view === 'history' ? renderHistory() : state.view === 'stats' ? renderStats() : renderSell()}</main>
+    <main>${locked() && !LOCKED_VIEWS.includes(state.view) ? renderSell() : state.view === 'recent' ? renderRecent() : state.view === 'kitchen' ? renderKitchen() : state.view === 'settings' ? renderSettings() : state.view === 'history' ? renderHistory() : state.view === 'stats' ? renderStats() : renderSell()}</main>
     <div id="tip" class="tip" role="tooltip"></div>
     ${state.lastSale ? renderSuccess(state.lastSale) : ''}
     ${state.openSaleId ? renderSaleDetail() : ''}
@@ -1012,6 +1202,7 @@ function renderInner(app) {
     ${state.choicePick ? renderChoicePick() : ''}
     ${state.linePrice ? renderLinePrice() : ''}
     ${state.modal ? renderModal(state.modal) : ''}
+    ${state.pinPad ? renderPinPad() : ''}
     <div id="toast" class="toast" role="status" aria-live="polite"></div>`;
 }
 
@@ -1019,17 +1210,20 @@ function renderHeader() {
   const online = navigator.onLine;
   return `
   <header class="topbar">
-    <button class="brand" data-action="switch-biz" title="Cambiar de negocio">${esc(state.business.name)} <span class="switch">⇄</span></button>
+    <button class="brand" data-action="${locked() ? 'unlock' : 'switch-biz'}" title="Cambiar de negocio">${esc(state.business.name)} <span class="switch">⇄</span></button>
     <div class="chips">
       <span id="netChip" class="chip ${online ? (state.syncPending ? 'warn' : 'ok') : 'off'}">${netChipText()}</span>
     </div>
     <nav class="tabs">
       <button class="tab ${state.view === 'sell' ? 'active' : ''}" data-action="view" data-view="sell">Vender</button>
+      ${locked() ? `<button class="tab ${state.view === 'recent' ? 'active' : ''}" data-action="view" data-view="recent">Últimas</button>` : `
       <button class="tab ${state.view === 'history' ? 'active' : ''}" data-action="view" data-view="history">Historial</button>
-      <button class="tab ${state.view === 'stats' ? 'active' : ''}" data-action="view" data-view="stats">Datos</button>
+      <button class="tab ${state.view === 'stats' ? 'active' : ''}" data-action="view" data-view="stats">Datos</button>`}
       ${state.kitchen.enabled ? `<button class="tab ${state.view === 'kitchen' ? 'active' : ''}" data-action="view" data-view="kitchen">Cocina</button>` : ''}
-      <button class="tab ${state.view === 'settings' ? 'active' : ''}" data-action="view" data-view="settings">Ajustes</button>
+      ${locked() ? '<button class="tab lock-tab" data-action="unlock" aria-label="Desbloquear con la contraseña de encargado">🔒 Encargado</button>'
+        : `<button class="tab ${state.view === 'settings' ? 'active' : ''}" data-action="view" data-view="settings">Ajustes</button>`}
     </nav>
+    ${profilesOn() && currentProfile() ? `<button class="relock ${locked() ? 'is-caja' : ''}" data-action="change-profile">${locked() ? '🧑' : '🔓'} ${esc(currentProfile().name)} · Cambiar de perfil</button>` : ''}
   </header>`;
 }
 
@@ -1298,12 +1492,12 @@ function renderSettings() {
   const sec = SETTINGS_SECTIONS.some(([k]) => k === state.setSec) ? state.setSec : 'carta';
   // (solo para las pruebas automáticas: ?all-sections muestra todas las secciones a la vez)
   const all = /all-sections/.test(location.search);
-  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderFiscalCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderDataCard()
+  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderFiscalCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderProfilesCard() + renderDataCard()
     : sec === 'gastos' ? renderExpenses()
     : sec === 'socios' ? renderPartnersCard()
     : sec === 'tickets' ? renderPrintCard() + renderFiscalCard() + renderKitchenCard()
     : sec === 'feria' ? renderExcelCard() + renderEditionCard()
-    : sec === 'datos' ? renderDataCard()
+    : sec === 'datos' ? renderProfilesCard() + renderDataCard()
     : renderCartaCard();
   return `
   <div class="settings">
@@ -1416,7 +1610,7 @@ function renderDayBar() {
   const d = currentDay();
   return `
   <div class="daybar">
-    <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} · caja inicial <strong>${openingLabel(d)}</strong></span>
+    <span>Jornada abierta desde <strong>${timeLabel(d.openedAt)}</strong>${dayKey(d.openedAt) !== dayKey(new Date().toISOString()) ? ` (${esc(dayLabel(dayKey(d.openedAt)))})` : ''} ${locked() ? '' : ` · caja inicial <strong>${openingLabel(d)}</strong>`}</span>
     ${state.sortingGrid ? '' : '<button class="btn small" data-action="sort-grid" data-on="1">↕ Ordenar</button>'}
     <button class="btn small dark" data-action="day-close-start">Finalizar día</button>
   </div>`;
@@ -2418,7 +2612,7 @@ async function loadSales() {
     state.sales = await db.getAllSales();
     state.salesLoaded = true;
     state.salesCount = state.sales.length;
-    if (state.view === 'history' || onExpenses() || state.view === 'stats' || state.view === 'kitchen') { kitchenNoteSeen(); render(); }
+    if (state.view === 'history' || onExpenses() || state.view === 'stats' || state.view === 'kitchen' || state.view === 'recent') { kitchenNoteSeen(); render(); }
   } catch (err) { showError('No se ha podido leer el historial: ' + err.message); }
 }
 
@@ -2496,7 +2690,7 @@ function renderSaleDetail() {
         <button class="btn ghost" data-action="close-sale">Cerrar ✕</button>
       </div>
       ${isVoid ? `<p class="void-banner">ANULADA el ${esc(fullLabel(s.voidedAt))}${s.voidReason ? `<br>Motivo: ${esc(s.voidReason)}` : ''}<br>No cuenta en totales ni estadísticas.</p>` : '<p class="ok-banner">Venta válida</p>'}
-      <p class="muted">${esc(fullLabel(s.createdAt))}</p>
+      <p class="muted">${esc(fullLabel(s.createdAt))}${s.by ? ` · cobró <strong>${esc(s.by)}</strong>` : ''}</p>
       <table class="items">
         <thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th>Importe</th></tr></thead>
         <tbody>${s.items.map(i => `<tr><td>${esc(i.name)}${i.special ? ` <small class="special">precio especial${i.listPriceCents !== null && i.listPriceCents !== undefined && i.listPriceCents !== i.unitPriceCents ? ` (normal ${formatEuros(i.listPriceCents)})` : ''}</small>` : ''}</td><td>${i.qty}</td><td>${formatEuros(i.unitPriceCents)}</td><td>${formatEuros(i.lineTotalCents)}</td></tr>`).join('')}</tbody>
@@ -2628,7 +2822,7 @@ async function onClick(e) {
     case 'comp-edit': startCompEdit(el.dataset.id); break;
     case 'line-price': startLinePrice(el.dataset.id); break;
     case 'open-biz': openBusiness(el.dataset.id); break;
-    case 'switch-biz': switchBusiness(); break;
+    case 'switch-biz': if (locked()) { askPin(() => switchBusiness()); break; } switchBusiness(); break;
     case 'biz-rename': { const b = state.businesses.find(x => x.id === el.dataset.id); state.bizEdit = { id: b.id, name: b.name }; render(); document.getElementById('bizName')?.select(); break; }
     case 'biz-add': state.bizEdit = { id: null, name: '' }; render(); document.getElementById('bizName')?.focus(); break;
     case 'biz-cancel': state.bizEdit = null; render(); break;
@@ -2692,14 +2886,28 @@ async function onClick(e) {
     case 'exp-edit-cancel': state.expenseEdit = null; render(); break;
     case 'partner-detail': state.partnerDetail = el.dataset.id; render(); break;
     case 'partner-detail-close': state.partnerDetail = null; render(); break;
-    case 'day-close-start': startCloseDay(); break;
+    case 'day-close-start': if (locked()) { askPin(() => startCloseDay()); break; } startCloseDay(); break;
+    case 'unlock': askPin(() => { toast(`${currentProfile().name}: ya puedes verlo todo.`); render(); }); break;
+    case 'change-profile': changeProfile(); break;
+    case 'pick-profile': pickProfile(el.dataset.id); break;
+    case 'prof-first': askProfileForm(null, true); break;
+    case 'prof-add': askProfileForm(); break;
+    case 'prof-edit': askProfileForm(state.profiles.find(p => p.id === el.dataset.id)); break;
+    case 'prof-pin': askProfilePin(el.dataset.id); break;
+    case 'prof-del': askProfileDelete(el.dataset.id); break;
+    case 'prof-off': askProfilesOff(); break;
+    case 'pinpad': pinPadKey(el.dataset.k); break;
+    case 'pinpad-cancel': state.pinPad = null; render(); break;
+
     case 'day-close-confirm': confirmCloseDay(); break;
     case 'day-close-cancel': state.dayForm = null; render(); break;
     case 'day-closed-ok': state.dayForm = null; render(); break;
     case 'confirm': confirmSale(); break;
     case 'sheet': state.sheetOpen = el.dataset.open === '1'; render(); break;
     case 'view':
+      if (locked() && !LOCKED_VIEWS.includes(el.dataset.view)) { askPin(() => { state.view = el.dataset.view; if (['history', 'stats'].includes(state.view)) loadSales(); render(); }); break; }
       state.view = el.dataset.view; state.sheetOpen = false;
+      if (state.view === 'recent') loadSales();
       if (state.view === 'expenses') { state.view = 'settings'; state.setSec = 'gastos'; }
       if (state.view === 'settings') refreshStorageInfo();
       if (state.view === 'history' || onExpenses() || state.view === 'stats' || state.view === 'kitchen') loadSales();
@@ -2715,7 +2923,11 @@ async function onClick(e) {
     case 'k-only': setKitchenOnly(el.dataset.on === '1'); break;
     case 'hist-day': state.histDay = el.dataset.day || null; render(); break;
     case 'hist-method': state.histMethod = el.dataset.m; render(); break;
-    case 'open-sale': state.openSaleId = el.dataset.id; render(); break;
+    case 'open-sale': {
+      // En modo caja solo se pueden abrir las 5 últimas ventas
+      if (locked()) { const last5 = [...state.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5).map(x => x.id); if (!last5.includes(el.dataset.id)) break; }
+      state.openSaleId = el.dataset.id; render(); break;
+    }
     case 'close-sale': state.openSaleId = null; render(); break;
     case 'void-sale': askVoid(el.dataset.id); break;
     case 'modal-cancel': state.modal = null; render(); break;
@@ -2821,7 +3033,7 @@ function resetBusinessState() {
     salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
     exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
     compEdit: null, choicePick: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
-    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
+    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, profiles: [], profileId: null, pinPad: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
   });
 }
 
@@ -3103,6 +3315,9 @@ function refreshFromRemote() {
   const pr = v('printing'); state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
   const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled) };
   state.fiscal = v('fiscal') || null;
+  state.profiles = v('profiles') || [];
+  if (state.profileId && !currentProfile()) state.profileId = null;
+  if (locked() && !LOCKED_VIEWS.includes(state.view)) state.view = 'sell';
   if (!state.kitchen.enabled && state.view === 'kitchen') { state.view = 'sell'; state.kitchenOnly = false; }
   state.sales = r.getAllSales(); state.salesLoaded = true; state.salesCount = state.sales.length;
   kitchenNoteSeen();
@@ -3156,6 +3371,8 @@ async function loadBusiness() {
     const pr = await db.kvGet('printing');
     state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
     state.fiscal = (await db.kvGet('fiscal')) || null;
+    state.profiles = (await db.kvGet('profiles')) || [];
+    state.profileId = null;     // con perfiles, al abrir siempre se elige quién está
     const kc = await db.kvGet('kitchen');
     state.kitchen = { enabled: !!(kc && kc.enabled) };
     state.kitchenOnly = state.kitchen.enabled && localGet('caja-cocina-' + state.business.id) === '1';

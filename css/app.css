@@ -644,3 +644,30 @@ button.brand { min-height: 44px; padding: 6px 4px 6px 0; }
 .errlog li span { color: var(--muted); }
 .errlog small { display: block; color: var(--muted); }
 body { padding-top: var(--alert-h, 0px); }
+
+/* Modo caja */
+.lock-tab { background: #fff4d6; }
+.relock { display: block; width: 100%; min-height: 36px; margin: 6px 0 0; border: 0; border-radius: 10px; background: #e7f4ec; color: var(--green-dark); font-weight: 700; font-size: 14px; }
+.pin-modal { max-width: 380px; text-align: center; }
+.recent { padding: 12px; }
+.relock.is-caja { background: #eef1f6; color: var(--ink, #222); }
+.profile-pick { max-width: 640px; margin: 0 auto; padding: 32px 16px; text-align: center; }
+.profile-pick h1 { font-size: 22px; margin: 0 0 4px; }
+.profile-pick h2 { font-size: 18px; font-weight: 600; color: var(--muted, #666); margin: 0 0 20px; }
+.profile-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.profile-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 18px 10px; min-height: 120px; border: 2px solid #dde3ea; border-radius: 16px; background: #fff; font: inherit; cursor: pointer; }
+.profile-btn.encargado { border-color: #f0d48a; background: #fffaf0; }
+.profile-btn .p-icon { font-size: 32px; }
+.profile-btn .p-name { font-size: 18px; font-weight: 700; }
+.profile-btn .p-role { font-size: 12px; color: var(--muted, #666); }
+.profile-list { list-style: none; padding: 0; margin: 8px 0 12px; }
+.profile-list li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid #eee; }
+.profile-list .p-name { flex: 1; font-weight: 600; display: flex; flex-direction: column; }
+.profile-list .p-role { font-weight: 400; color: var(--muted, #666); font-size: 12px; }
+.profile-list .p-acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.radio { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
+@media (prefers-color-scheme: dark) {
+  .profile-btn { background: #1d2329; border-color: #333c45; color: inherit; }
+  .profile-btn.encargado { background: #2a2618; border-color: #6b5a2a; }
+  .relock.is-caja { background: #262c33; color: inherit; }
+}
