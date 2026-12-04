@@ -2890,12 +2890,12 @@ async function onClick(e) {
     case 'unlock': askPin(() => { toast(`${currentProfile().name}: ya puedes verlo todo.`); render(); }); break;
     case 'change-profile': changeProfile(); break;
     case 'pick-profile': pickProfile(el.dataset.id); break;
-    case 'prof-first': askProfileForm(null, true); break;
-    case 'prof-add': askProfileForm(); break;
-    case 'prof-edit': askProfileForm(state.profiles.find(p => p.id === el.dataset.id)); break;
-    case 'prof-pin': askProfilePin(el.dataset.id); break;
-    case 'prof-del': askProfileDelete(el.dataset.id); break;
-    case 'prof-off': askProfilesOff(); break;
+    case 'prof-first': if (profilesOn()) break; askProfileForm(null, true); break;
+    case 'prof-add': if (locked()) break; askProfileForm(); break;
+    case 'prof-edit': if (locked()) break; askProfileForm(state.profiles.find(p => p.id === el.dataset.id)); break;
+    case 'prof-pin': if (locked()) break; askProfilePin(el.dataset.id); break;
+    case 'prof-del': if (locked()) break; askProfileDelete(el.dataset.id); break;
+    case 'prof-off': if (locked()) break; askProfilesOff(); break;
     case 'pinpad': pinPadKey(el.dataset.k); break;
     case 'pinpad-cancel': state.pinPad = null; render(); break;
 
