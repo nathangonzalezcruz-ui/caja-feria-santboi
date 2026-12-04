@@ -1220,8 +1220,7 @@ function renderHeader() {
       <button class="tab ${state.view === 'history' ? 'active' : ''}" data-action="view" data-view="history">Historial</button>
       <button class="tab ${state.view === 'stats' ? 'active' : ''}" data-action="view" data-view="stats">Datos</button>`}
       ${state.kitchen.enabled ? `<button class="tab ${state.view === 'kitchen' ? 'active' : ''}" data-action="view" data-view="kitchen">Cocina</button>` : ''}
-      ${locked() ? '<button class="tab lock-tab" data-action="unlock" aria-label="Desbloquear con la contraseña de encargado">🔒 Encargado</button>'
-        : `<button class="tab ${state.view === 'settings' ? 'active' : ''}" data-action="view" data-view="settings">Ajustes</button>`}
+      ${locked() ? '' : `<button class="tab ${state.view === 'settings' ? 'active' : ''}" data-action="view" data-view="settings">Ajustes</button>`}
     </nav>
     ${profilesOn() && currentProfile() ? `<button class="relock ${locked() ? 'is-caja' : ''}" data-action="change-profile">${locked() ? '🧑' : '🔓'} ${esc(currentProfile().name)} · Cambiar de perfil</button>` : ''}
   </header>`;
