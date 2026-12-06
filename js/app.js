@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.32.0 · datos por horas';
+export const APP_VERSION = '0.33.0 · editar cierre de caja';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -1314,7 +1314,7 @@ function renderInner(app) {
   app.innerHTML = `
     ${window.__CAJA_PREVIEW ? `<div class="preview-bar">Vista previa · ${db.memoryMode ? '<strong>no se guarda: se pierde al recargar</strong>' : 'datos solo en este navegador'}</div>` : ''}
     ${state.kitchenOnly ? '' : renderHeader()}
-    <main>${locked() && !LOCKED_VIEWS.includes(state.view) ? renderSell() : state.view === 'recent' ? renderRecent() : state.view === 'kitchen' ? renderKitchen() : state.view === 'settings' ? renderSettings() : state.view === 'history' ? renderHistory() : state.view === 'stats' ? renderStats() : renderSell()}</main>
+    <main>${state.dayForm && state.dayForm.mode === 'edit' ? renderEditDay() : locked() && !LOCKED_VIEWS.includes(state.view) ? renderSell() : state.view === 'recent' ? renderRecent() : state.view === 'kitchen' ? renderKitchen() : state.view === 'settings' ? renderSettings() : state.view === 'history' ? renderHistory() : state.view === 'stats' ? renderStats() : renderSell()}</main>
     <div id="tip" class="tip" role="tooltip"></div>
     ${state.lastSale ? renderSuccess(state.lastSale) : ''}
     ${state.openSaleId ? renderSaleDetail() : ''}
@@ -1546,7 +1546,7 @@ function cashKey(k) {
     render();
     return;
   }
-  if (state.dayForm && (state.dayForm.mode === 'open' || state.dayForm.mode === 'close')) {
+  if (state.dayForm && ['open', 'close', 'edit'].includes(state.dayForm.mode)) {
     state.dayForm.text = applyKey(state.dayForm.text, k);
     render();
     return;
@@ -1878,8 +1878,73 @@ function renderClosedResult() {
       </dl>
       ${d.note ? `<p class="muted">Nota: ${esc(d.note)}</p>` : ''}
       <button class="btn primary big full" data-action="day-closed-ok">Aceptar</button>
+      ${locked() ? '' : `<button class="btn full" data-action="day-edit-start" data-id="${d.id}">✏️ Editar este cierre</button>`}
     </div>
   </div>`;
+}
+
+/** Editar un cierre ya hecho: dinero contado, nota y (opcional) recalcular lo esperado. Se guarda el valor anterior. */
+function startEditDay(id) {
+  const d = state.days.find(x => x.id === id && x.closedAt); if (!d) return;
+  if (state.draft.lines.length) { toast('Cobra o cancela el pedido en curso antes de editar un cierre.', 'error'); return; }
+  state.dayForm = { mode: 'edit', dayId: d.id, text: (d.countedCents / 100).toFixed(2).replace('.', ',').replace(/,00$/, ''), note: d.note || '', recalc: false, saving: false };
+  render();
+}
+
+async function editedSummary(d, recalc) {
+  if (!recalc) return { sm: d.summary, expected: d.expectedCents };
+  const sales = await db.getAllSales();
+  const sm = daySummary(d, sales, state.expenses);
+  return { sm, expected: sm.expectedCashCents };
+}
+
+function renderEditDay() {
+  const f = state.dayForm; const d = state.days.find(x => x.id === f.dayId);
+  if (!d) return '';
+  const counted = parseEuros(f.text);
+  const expected = d.expectedCents;
+  return `
+  <div class="dayscreen">
+    <div class="card">
+      <div class="detail-head"><h2>Editar cierre de caja</h2><button class="btn ghost" data-action="day-edit-cancel">← Volver</button></div>
+      <p class="muted">Jornada ${esc(dayLabel(dayKey(d.openedAt)))} · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</p>
+      <dl class="cash-sum">
+        <div><dt>Caja al empezar</dt><dd>${d.openingSkipped ? 'Sin contar (cuenta como 0 €)' : formatEuros(d.openingCents)}</dd></div>
+        <div class="change"><dt>Debería haber (guardado)</dt><dd>${formatEuros(expected)}</dd></div>
+      </dl>
+      <div class="amount-box active"><span class="ab-label">Dinero contado en la caja</span>
+        <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      <p class="diff-line" id="dayDiff">${counted === null ? 'Escribe el dinero contado.' : diffText(counted - expected)}</p>
+      ${renderKeypad()}
+      <label class="field"><span>Nota (opcional)</span><input id="dayNote" type="text" value="${esc(f.note || '')}" placeholder="Ej.: faltan 2 € de un cambio mal dado"></label>
+      <label class="field check"><input type="checkbox" ${f.recalc ? 'checked' : ''} data-action="day-edit-recalc"> <span>Recalcular «lo que debería haber» con las ventas y gastos de ahora (si anulaste o añadiste algo después de cerrar)</span></label>
+      <button id="dayConfirm" class="btn primary big full" data-action="day-edit-save" ${counted === null || f.saving ? 'disabled' : ''}>Guardar cambios</button>
+    </div>
+  </div>`;
+}
+
+async function saveEditDay() {
+  const f = state.dayForm; if (!f || f.mode !== 'edit' || f.saving) return;
+  const d = state.days.find(x => x.id === f.dayId); if (!d) return;
+  const counted = parseEuros(f.text);
+  if (counted === null) { toast('Escribe el dinero contado.', 'error'); return; }
+  f.saving = true;
+  const btn = document.getElementById('dayConfirm'); if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
+  const before = { ...d };
+  try {
+    const { sm, expected } = await editedSummary(d, f.recalc);
+    const entry = { at: new Date().toISOString(), countedCents: d.countedCents, expectedCents: d.expectedCents, diffCents: d.diffCents, note: d.note || '' };
+    Object.assign(d, { countedCents: counted, expectedCents: expected, diffCents: counted - expected, note: (f.note || '').trim(), summary: sm,
+      editedAt: entry.at, history: [...(d.history || []), entry] });
+    await saveDays();
+    state.dayForm = null;
+    toast('Cierre de caja actualizado.');
+  } catch (err) {
+    Object.assign(d, before);
+    f.saving = false;
+    showError('No se ha podido guardar el cierre: ' + err.message);
+  }
+  render();
 }
 
 function renderDaysHistory() {
@@ -1896,9 +1961,11 @@ function renderDaysHistory() {
         <span><strong>${esc(dayLabel(dayKey(d.openedAt)))}</strong> · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</span>
         <span>Inicial ${openingLabel(d)} · esperado ${formatEuros(d.expectedCents)} · contado ${formatEuros(d.countedCents)}</span>
         <span>${diffText(d.diffCents)}${d.note ? ` · ${esc(d.note)}` : ''}</span>
+        ${d.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(d.editedAt)))} · ${timeLabel(d.editedAt)}${d.history && d.history.length ? ` · antes: contado ${formatEuros(d.history[d.history.length - 1].countedCents)}` : ''}</span>` : ''}
+        ${locked() ? '' : `<span class="e-acts"><button class="link e-edit" data-action="day-edit-start" data-id="${d.id}">Editar</button></span>`}
       </li>`).join('')}
     </ul>
-    <p class="hint">Cada cierre guarda las cifras del momento en que se hizo. Si después se anula una venta de esa jornada, el cierre no cambia.</p>
+    <p class="hint">Cada cierre guarda las cifras del momento en que se hizo. Si después se anula una venta de esa jornada, el cierre no cambia, salvo que lo edites y pidas recalcular lo esperado.</p>
   </section>`;
 }
 
@@ -3061,6 +3128,10 @@ async function onClick(e) {
     case 'day-close-confirm': confirmCloseDay(); break;
     case 'day-close-cancel': state.dayForm = null; render(); break;
     case 'day-closed-ok': state.dayForm = null; render(); break;
+    case 'day-edit-start': if (locked()) break; startEditDay(el.dataset.id); break;
+    case 'day-edit-cancel': state.dayForm = null; render(); break;
+    case 'day-edit-save': saveEditDay(); break;
+    case 'day-edit-recalc': if (state.dayForm && state.dayForm.mode === 'edit') { state.dayForm.recalc = !state.dayForm.recalc; render(); } break;
     case 'confirm': confirmSale(); break;
     case 'sheet': state.sheetOpen = el.dataset.open === '1'; render(); break;
     case 'view':
@@ -3602,7 +3673,7 @@ async function start() {
 document.addEventListener('click', onClick);
 // En ordenador también se puede escribir el efectivo con el teclado físico.
 document.addEventListener('keydown', e => {
-  const dayEntry = state.dayForm && (state.dayForm.mode === 'open' || state.dayForm.mode === 'close');
+  const dayEntry = state.dayForm && ['open', 'close', 'edit'].includes(state.dayForm.mode);
   if (state.modal || state.lastSale) return;
   if (onExpenses() || state.expenseEdit || state.linePrice) {
     if (e.target && e.target.tagName === 'INPUT') return;
@@ -3611,7 +3682,7 @@ document.addEventListener('keydown', e => {
     else if (e.key === 'Backspace') { e.preventDefault(); cashKey('back'); }
     return;
   }
-  if (state.view !== 'sell') return;
+  if (state.view !== 'sell' && !(state.dayForm && state.dayForm.mode === 'edit')) return;
   if (!dayEntry && (state.draft.screen !== 'checkout' || state.draft.method !== 'cash')) return;
   if (e.target && e.target.tagName === 'INPUT') return;
   if (/^\d$/.test(e.key)) cashKey(e.key);

@@ -1,6 +1,6 @@
 // Service worker: guarda una copia de los archivos de la app para que abra SIN conexión.
 // Al publicar una versión nueva, cambia CACHE para que el dispositivo descargue los archivos nuevos.
-const CACHE = 'caja-v0.32.0';
+const CACHE = 'caja-v0.33.0';
 const FILES = [
   './', './index.html', './css/app.css', './js/app.js', './js/money.js', './js/db.js', './js/time.js', './js/settle.js', './js/excel.js', './js/stats.js', './js/print.js', './js/cloud.js', './js/firebase-config.js', './vendor/firebase/firebase-app.js', './vendor/firebase/firebase-auth.js', './vendor/firebase/firebase-firestore.js',
   './manifest.webmanifest', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png',
