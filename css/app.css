@@ -689,3 +689,6 @@ body { padding-top: var(--alert-h, 0px); }
 .period-box input { min-height: 44px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
 .period-quick { display: flex; gap: 6px; flex-wrap: wrap; }
 .period-box .warn-text { width: 100%; margin: 0; }
+.edit-sub { margin: 14px 0 6px; font-size: 16px; }
+button.amount-box { display: flex; width: 100%; text-align: left; font: inherit; cursor: pointer; border: 2px solid var(--line); }
+button.amount-box.active { border-color: var(--ink); }

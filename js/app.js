@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.34.0 · editar cierre y forma de pago';
+export const APP_VERSION = '0.34.1 · cierre con tarjeta';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -1547,7 +1547,8 @@ function cashKey(k) {
     return;
   }
   if (state.dayForm && ['open', 'close', 'edit'].includes(state.dayForm.mode)) {
-    state.dayForm.text = applyKey(state.dayForm.text, k);
+    if (state.dayForm.mode === 'edit' && state.dayForm.field === 'card') state.dayForm.cardText = applyKey(state.dayForm.cardText, k);
+    else state.dayForm.text = applyKey(state.dayForm.text, k);
     render();
     return;
   }
@@ -1887,7 +1888,9 @@ function renderClosedResult() {
 function startEditDay(id) {
   const d = state.days.find(x => x.id === id && x.closedAt); if (!d) return;
   if (state.draft.lines.length) { toast('Cobra o cancela el pedido en curso antes de editar un cierre.', 'error'); return; }
-  state.dayForm = { mode: 'edit', dayId: d.id, text: (d.countedCents / 100).toFixed(2).replace('.', ',').replace(/,00$/, ''), note: d.note || '', recalc: false, saving: false };
+  const eu = c => (c / 100).toFixed(2).replace('.', ',').replace(/,00$/, '');
+  state.dayForm = { mode: 'edit', dayId: d.id, text: eu(d.countedCents), cardText: d.cardCountedCents === null || d.cardCountedCents === undefined ? '' : eu(d.cardCountedCents),
+    field: 'cash', note: d.note || '', recalc: false, saving: false };
   render();
 }
 
@@ -1902,6 +1905,7 @@ function renderEditDay() {
   const f = state.dayForm; const d = state.days.find(x => x.id === f.dayId);
   if (!d) return '';
   const counted = parseEuros(f.text);
+  const cardCounted = f.cardText ? parseEuros(f.cardText) : null;
   const expected = d.expectedCents;
   return `
   <div class="dayscreen">
@@ -1912,9 +1916,15 @@ function renderEditDay() {
         <div><dt>Caja al empezar</dt><dd>${d.openingSkipped ? 'Sin contar (cuenta como 0 €)' : formatEuros(d.openingCents)}</dd></div>
         <div class="change"><dt>Debería haber (guardado)</dt><dd>${formatEuros(expected)}</dd></div>
       </dl>
-      <div class="amount-box active"><span class="ab-label">Dinero contado en la caja</span>
-        <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
+      <h3 class="edit-sub">💶 Efectivo</h3>
+      <button class="amount-box ${f.field !== 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="cash"><span class="ab-label">Dinero contado en la caja</span>
+        <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></button>
       <p class="diff-line" id="dayDiff">${counted === null ? 'Escribe el dinero contado.' : diffText(counted - expected)}</p>
+      <h3 class="edit-sub">💳 Tarjeta</h3>
+      <dl class="cash-sum"><div class="change"><dt>Según la app</dt><dd>${formatEuros(d.summary ? d.summary.cardSalesCents : 0)}</dd></div></dl>
+      <button class="amount-box ${f.field === 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="card"><span class="ab-label">Total del datáfono (opcional)</span>
+        <span class="ab-value">${f.cardText ? esc(f.cardText) + ' €' : '<span class="ph">sin apuntar</span>'}</span></button>
+      ${cardCounted !== null ? `<p class="diff-line">${diffText(cardCounted - (d.summary ? d.summary.cardSalesCents : 0)).replace('La caja cuadra', 'La tarjeta cuadra')}</p>` : ''}
       ${renderKeypad()}
       <label class="field"><span>Nota (opcional)</span><input id="dayNote" type="text" value="${esc(f.note || '')}" placeholder="Ej.: faltan 2 € de un cambio mal dado"></label>
       <label class="field check"><input type="checkbox" ${f.recalc ? 'checked' : ''} data-action="day-edit-recalc"> <span>Recalcular «lo que debería haber» con las ventas y gastos de ahora (si anulaste o añadiste algo después de cerrar)</span></label>
@@ -1933,8 +1943,10 @@ async function saveEditDay() {
   const before = { ...d };
   try {
     const { sm, expected } = await editedSummary(d, f.recalc);
-    const entry = { at: new Date().toISOString(), countedCents: d.countedCents, expectedCents: d.expectedCents, diffCents: d.diffCents, note: d.note || '' };
+    const entry = { at: new Date().toISOString(), countedCents: d.countedCents, expectedCents: d.expectedCents, diffCents: d.diffCents, note: d.note || '', cardCountedCents: d.cardCountedCents ?? null };
+    const cardCounted = f.cardText ? parseEuros(f.cardText) : null;
     Object.assign(d, { countedCents: counted, expectedCents: expected, diffCents: counted - expected, note: (f.note || '').trim(), summary: sm,
+      cardCountedCents: cardCounted, cardDiffCents: cardCounted === null ? null : cardCounted - (sm ? sm.cardSalesCents : 0),
       editedAt: entry.at, history: [...(d.history || []), entry] });
     await saveDays();
     state.dayForm = null;
@@ -1961,6 +1973,7 @@ function renderDaysHistory() {
         <span><strong>${esc(dayLabel(dayKey(d.openedAt)))}</strong> · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</span>
         <span>Inicial ${openingLabel(d)} · esperado ${formatEuros(d.expectedCents)} · contado ${formatEuros(d.countedCents)}</span>
         <span>${diffText(d.diffCents)}${d.note ? ` · ${esc(d.note)}` : ''}</span>
+        <span>💳 Tarjeta: app ${formatEuros(d.summary ? d.summary.cardSalesCents : 0)}${d.cardCountedCents !== null && d.cardCountedCents !== undefined ? ` · datáfono ${formatEuros(d.cardCountedCents)} · ${d.cardDiffCents === 0 ? '<span class="ok-text">✓ cuadra</span>' : `<span class="warn-text">${d.cardDiffCents > 0 ? 'sobran' : 'faltan'} ${formatEuros(Math.abs(d.cardDiffCents))}</span>`}` : ''}</span>
         ${d.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(d.editedAt)))} · ${timeLabel(d.editedAt)}${d.history && d.history.length ? ` · antes: contado ${formatEuros(d.history[d.history.length - 1].countedCents)}` : ''}</span>` : ''}
         ${locked() ? '' : `<span class="e-acts"><button class="link e-edit" data-action="day-edit-start" data-id="${d.id}">Editar</button></span>`}
       </li>`).join('')}
@@ -3163,6 +3176,7 @@ async function onClick(e) {
     case 'day-edit-start': if (locked()) break; startEditDay(el.dataset.id); break;
     case 'day-edit-cancel': state.dayForm = null; render(); break;
     case 'day-edit-save': saveEditDay(); break;
+    case 'day-edit-field': if (state.dayForm && state.dayForm.mode === 'edit') { state.dayForm.field = el.dataset.f; render(); } break;
     case 'day-edit-recalc': if (state.dayForm && state.dayForm.mode === 'edit') { state.dayForm.recalc = !state.dayForm.recalc; render(); } break;
     case 'confirm': confirmSale(); break;
     case 'sheet': state.sheetOpen = el.dataset.open === '1'; render(); break;
