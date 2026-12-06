@@ -673,3 +673,14 @@ body { padding-top: var(--alert-h, 0px); }
 .ticket-text-card .fld { display: block; margin: 8px 0; }
 .ticket-text-card .fld span { display: block; font-size: 14px; font-weight: 600; margin-bottom: 4px; }
 .ticket-text-card .fld input, .ticket-text-card textarea { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; box-sizing: border-box; }
+.stations { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.stations h3 { margin: 0 0 4px; font-size: 16px; }
+.station-box { border: 1px solid var(--line); border-radius: 12px; padding: 10px; margin: 8px 0; background: #fff; }
+.st-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.st-head span { display: flex; gap: 6px; }
+.st-prods { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 10px; }
+.st-prods .chk { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 15px; }
+.st-prods input { width: 22px; height: 22px; }
+.k-stations { display: flex; gap: 8px; margin-bottom: 10px; }
+.k-stations .seg-btn { flex: 1; min-height: 52px; font-size: 18px; font-weight: 800; border-radius: 12px; border: 2px solid var(--line); background: var(--bg); color: var(--ink); }
+.k-stations .seg-btn.sel { background: var(--ink); color: #fff; border-color: var(--ink); }

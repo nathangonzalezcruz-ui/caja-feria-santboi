@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.30.1 · perfiles sin descripción';
+export const APP_VERSION = '0.31.0 · varias cocinas';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -322,7 +322,7 @@ async function confirmSale() {
   // Comanda para la pantalla de cocina: solo los productos que son comida
   if (state.kitchen.enabled) {
     const idx = sale.items.map((it, i) => itemIsFood(it) ? i : -1).filter(i => i >= 0);
-    if (idx.length) sale.kitchen = { lines: idx.map(i => ({ i, done: false })), doneAt: null };
+    if (idx.length) sale.kitchen = { lines: idx.map(i => ({ i, done: false, st: lineStation(sale.items[i]) })), doneAt: null };
   }
   const wantTicket = state.printing.enabled && ticketWanted(o);
   try {
@@ -906,7 +906,7 @@ function submitFiscal() {
 function localGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localSet(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* sin almacenamiento */ } }
 async function setKitchen(enabled) {
-  state.kitchen = { enabled };
+  state.kitchen = { ...state.kitchen, enabled };
   await db.kvSet('kitchen', state.kitchen);
   if (!enabled) { state.kitchenOnly = false; localSet('caja-cocina-' + state.business.id, null); if (state.view === 'kitchen') state.view = 'settings'; }
   render();
@@ -930,8 +930,82 @@ function renderKitchenCard() {
         <button class="seg-btn ${!on ? 'sel' : ''}" data-action="kitchen-enable" data-on="0">No</button>
       </div>
       ${on ? `<p class="hint">${foodCount ? `✓ ${foodCount} producto(s) cuentan como comida (casilla «🍔 Comida» de la carta).` : '⚠ Marca en la carta qué productos son comida: si no, no llegará nada a cocina.'}
-        Aparece la pestaña <strong>Cocina</strong>. En el aparato de cocina, ábrela y pulsa «Solo cocina».</p>` : ''}
+        Aparece la pestaña <strong>Cocina</strong>. En el aparato de cocina, ábrela y pulsa «Solo cocina».</p>
+      ${renderStationsBlock()}` : ''}
     </section>`;
+}
+// ---------- Varias cocinas (puestos) ----------
+// «Cocina» es la principal. Se pueden añadir más (p. ej. «Pinchos») y elegir qué comida va a cada una.
+const MAIN_ST = 'main';
+function stations() { return [{ id: MAIN_ST, name: 'Cocina' }, ...(state.kitchen.stations || [])]; }
+function productStation(id) {
+  const p = state.products.find(x => x.id === baseId(id));
+  const st = p && p.station;
+  return st && (state.kitchen.stations || []).some(x => x.id === st) ? st : null;
+}
+/** A qué cocina va una línea vendida. Un combo va a la de su producto; si no tiene, a la de su comida si es toda de la misma. */
+function lineStation(it) {
+  if (it.custom) return MAIN_ST;
+  const own = productStation(it.productId); if (own) return own;
+  const comps = (it.components || []).filter(c => isFood(c.productId)).map(c => productStation(c.productId) || MAIN_ST);
+  if (comps.length && comps.every(x => x === comps[0])) return comps[0];
+  return MAIN_ST;
+}
+const lineSt = l => l.st && (state.kitchen.stations || []).some(x => x.id === l.st) ? l.st : MAIN_ST;
+function myStation() {
+  const st = localGet('caja-cocina-puesto-' + state.business.id);
+  return stations().some(x => x.id === st) ? st : MAIN_ST;
+}
+function setMyStation(st) { localSet('caja-cocina-puesto-' + state.business.id, st === MAIN_ST ? null : st); kitchenSeen = null; kitchenNoteSeen(); render(); }
+async function saveKitchenCfg() { await db.kvSet('kitchen', state.kitchen); render(); }
+function renderStationsBlock() {
+  const extra = state.kitchen.stations || [];
+  const foods = state.products.filter(p => p.food && !(p.components || []).length && !(p.choices || []).length);
+  return `
+    <div class="stations">
+      <h3>Cocinas</h3>
+      <p class="hint">Si hay más de una (por ejemplo, una para los pinchos), cada pantalla de cocina elige cuál es y solo ve lo suyo. Lo que no marques va a «Cocina».</p>
+      ${extra.map(st => `
+        <div class="station-box">
+          <div class="st-head"><strong>👨‍🍳 ${esc(st.name)}</strong>
+            <span><button class="btn small" data-action="st-rename" data-id="${esc(st.id)}">Nombre</button>
+            <button class="btn small danger" data-action="st-del" data-id="${esc(st.id)}" aria-label="Quitar ${esc(st.name)}">✕</button></span></div>
+          <p class="hint">Qué va a «${esc(st.name)}»:</p>
+          <div class="st-prods">${foods.map(p => `<label class="chk"><input type="checkbox" class="st-prod" data-st="${esc(st.id)}" data-pid="${esc(p.id)}" ${p.station === st.id ? 'checked' : ''}> ${esc(p.name)}</label>`).join('') || '<span class="hint">No hay comida en la carta.</span>'}</div>
+        </div>`).join('')}
+      <button class="btn full" data-action="st-add">+ Añadir otra cocina</button>
+    </div>`;
+}
+function askStationName(st = null) {
+  state.modal = { title: st ? 'Nombre de la cocina' : 'Nueva cocina', confirmLabel: 'Guardar',
+    html: `<label class="field fld"><span>Nombre</span><input id="stName" maxlength="20" value="${esc(st ? st.name : '')}" placeholder="Ej.: Pinchos" autocomplete="off"></label><p id="stErr" class="warn-text"></p>`,
+    onConfirm: async () => {
+      const name = (document.getElementById('stName').value || '').trim();
+      if (!name) { document.getElementById('stErr').textContent = 'Pon un nombre.'; return; }
+      if (stations().some(x => x.name.toLowerCase() === name.toLowerCase() && (!st || x.id !== st.id))) { document.getElementById('stErr').textContent = 'Ya hay una cocina con ese nombre.'; return; }
+      if (st) st.name = name; else state.kitchen.stations = [...(state.kitchen.stations || []), { id: 'st' + uuid().slice(0, 8), name }];
+      state.modal = null; await saveKitchenCfg(); toast(st ? 'Nombre cambiado.' : `Cocina «${name}» creada. Marca qué productos van a ella.`);
+    } };
+  render();
+  setTimeout(() => { const i = document.getElementById('stName'); if (i) i.focus(); }, 30);
+}
+function askStationDelete(id) {
+  const st = (state.kitchen.stations || []).find(x => x.id === id); if (!st) return;
+  state.modal = { title: `Quitar la cocina «${st.name}»`, danger: true, confirmLabel: 'Quitar',
+    html: '<p>Sus productos volverán a salir en «Cocina».</p>',
+    onConfirm: async () => {
+      state.kitchen.stations = state.kitchen.stations.filter(x => x.id !== id);
+      let touched = false;
+      for (const p of state.products) if (p.station === id) { delete p.station; touched = true; }
+      if (touched) await saveProducts();
+      state.modal = null; await saveKitchenCfg(); toast('Cocina quitada.');
+    } };
+  render();
+}
+async function toggleStationProduct(st, pid, on) {
+  const p = state.products.find(x => x.id === pid); if (!p) return;
+  if (on) p.station = st; else if (p.station === st) delete p.station;
+  await saveProducts(); render();
 }
 function kitchenOrders() {
   return state.sales.filter(s => s.kitchen && s.status !== 'void');
@@ -940,15 +1014,18 @@ function minsAgo(iso) { return Math.max(0, Math.floor((Date.now() - Date.parse(i
 function renderKitchen() {
   if (!state.kitchen.enabled) return '<p class="empty">La pantalla de cocina está desactivada en Ajustes.</p>';
   if (!state.salesLoaded) return '<div class="loading">Cargando comandas…</div>';
-  const all = kitchenOrders();
-  const pending = all.filter(s => !s.kitchen.doneAt).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  const done = all.filter(s => s.kitchen.doneAt).sort((a, b) => b.kitchen.doneAt.localeCompare(a.kitchen.doneAt)).slice(0, 6);
+  const me = myStation(), sts = stations();
+  const mine = s => s.kitchen.lines.filter(l => lineSt(l) === me);
+  const all = kitchenOrders().filter(s => mine(s).length);
+  const pending = all.filter(s => mine(s).some(l => !l.done)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const doneAt = s => (s.kitchen.stDone && s.kitchen.stDone[me]) || s.kitchen.doneAt || s.createdAt;
+  const done = all.filter(s => mine(s).every(l => l.done)).sort((a, b) => doneAt(b).localeCompare(doneAt(a))).slice(0, 6);
   const card = s => {
     const m = minsAgo(s.createdAt);
     return `
     <article class="kcard ${m >= 15 ? 'late' : m >= 8 ? 'warn' : ''}">
       <header><span class="k-no">${s.orderNo ?? '—'}</span><span class="k-age">${m === 0 ? 'ahora' : `hace ${m} min`}</span></header>
-      <ul>${s.kitchen.lines.map(l => { const it = s.items[l.i]; if (!it) return ''; const comps = (it.components || []).filter(c => isFood(c.productId));
+      <ul>${mine(s).map(l => { const it = s.items[l.i]; if (!it) return ''; const comps = (it.components || []).filter(c => isFood(c.productId));
         return `<li><button class="kline ${l.done ? 'done' : ''}" data-action="k-line" data-id="${esc(s.id)}" data-i="${l.i}">
           <span class="k-qty">${it.qty}</span><span class="k-name">${esc(it.name)}${comps.length ? `<small>${comps.map(c => `${c.qty * it.qty} ${esc(c.name)}`).join(' · ')}</small>` : ''}</span><span class="k-tick">${l.done ? '✓' : ''}</span></button></li>`; }).join('')}</ul>
       <button class="btn primary full k-all" data-action="k-all" data-id="${esc(s.id)}">✓ Ha salido todo</button>
@@ -956,6 +1033,7 @@ function renderKitchen() {
   };
   return `
   <div class="kitchen">
+    ${sts.length > 1 ? `<div class="k-stations" role="group" aria-label="Qué cocina es esta pantalla">${sts.map(x => `<button class="seg-btn ${x.id === me ? 'sel' : ''}" data-action="k-station" data-st="${esc(x.id)}">${esc(x.name)}</button>`).join('')}</div>` : ''}
     <div class="k-bar">
       <strong>${pending.length ? `${pending.length} comanda${pending.length === 1 ? '' : 's'} pendiente${pending.length === 1 ? '' : 's'}` : 'Sin comandas pendientes'}</strong>
       <button class="btn small ${kitchenAudio ? '' : 'dark'}" data-action="k-sound">${kitchenAudio ? '🔔 Sonido activado' : '🔕 Activar sonido'}</button>
@@ -963,7 +1041,7 @@ function renderKitchen() {
     </div>
     <p class="hint">Toca un producto cuando salga (queda tachado). Cuando sale todo, la comanda pasa a «Ya servidas».</p>
     ${pending.length ? `<div class="kgrid">${pending.map(card).join('')}</div>` : '<p class="empty k-empty">No hay comandas pendientes 👌</p>'}
-    ${done.length ? `<h3 class="k-sub">Ya servidas</h3><ul class="kdone">${done.map(s => `<li><span>Pedido <strong>${s.orderNo ?? '—'}</strong> · ${esc(s.kitchen.lines.map(l => s.items[l.i] ? `${s.items[l.i].qty} ${s.items[l.i].name}` : '').join(', '))}</span>
+    ${done.length ? `<h3 class="k-sub">Ya servidas</h3><ul class="kdone">${done.map(s => `<li><span>Pedido <strong>${s.orderNo ?? '—'}</strong> · ${esc(mine(s).map(l => s.items[l.i] ? `${s.items[l.i].qty} ${s.items[l.i].name}` : '').join(', '))}</span>
       <button class="btn small" data-action="k-undo" data-id="${esc(s.id)}">Deshacer</button></li>`).join('')}</ul>` : ''}
   </div>`;
 }
@@ -974,15 +1052,22 @@ async function kitchenPatch(id, fn) {
     render();
   } catch (err) { showError('No se ha podido guardar en cocina: ' + err.message); }
 }
-function kitchenToggleLine(id, i) {
-  kitchenPatch(id, k => {
-    const l = k.lines.find(x => x.i === i); if (l) l.done = !l.done;
-    k.doneAt = k.lines.every(x => x.done) ? new Date().toISOString() : null;
-    return k;
-  });
+/** Recalcula si la comanda está terminada (entera y en cada cocina). */
+function kitchenSettle(k) {
+  const now = new Date().toISOString();
+  k.stDone = k.stDone || {};
+  for (const st of new Set(k.lines.map(lineSt))) {
+    const ls = k.lines.filter(l => lineSt(l) === st);
+    if (ls.every(l => l.done)) k.stDone[st] = k.stDone[st] || now; else delete k.stDone[st];
+  }
+  k.doneAt = k.lines.every(x => x.done) ? (k.doneAt || now) : null;
+  return k;
 }
-function kitchenAllDone(id) { kitchenPatch(id, k => { k.lines.forEach(l => { l.done = true; }); k.doneAt = new Date().toISOString(); return k; }); }
-function kitchenUndo(id) { kitchenPatch(id, k => { k.lines.forEach(l => { l.done = false; }); k.doneAt = null; return k; }); }
+function kitchenToggleLine(id, i) {
+  kitchenPatch(id, k => { const l = k.lines.find(x => x.i === i); if (l) l.done = !l.done; return kitchenSettle(k); });
+}
+function kitchenAllDone(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (lineSt(l) === me) l.done = true; }); return kitchenSettle(k); }); }
+function kitchenUndo(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (lineSt(l) === me) l.done = false; }); return kitchenSettle(k); }); }
 
 // Sonido de comanda nueva (el navegador exige un toque para activar el audio).
 let kitchenAudio = null, kitchenSeen = null, kitchenTimer = null, wakeLock = null;
@@ -1004,7 +1089,8 @@ function beep() {
 /** Recuerda qué comandas había; si aparece una nueva pendiente, suena. */
 function kitchenNoteSeen() {
   if (!state.kitchen.enabled) return;
-  const ids = kitchenOrders().filter(s => !s.kitchen.doneAt).map(s => s.id);
+  const me = myStation();
+  const ids = kitchenOrders().filter(s => s.kitchen.lines.some(l => lineSt(l) === me && !l.done)).map(s => s.id);
   if (kitchenSeen && state.view === 'kitchen' && ids.some(id => !kitchenSeen.has(id))) { beep(); }
   kitchenSeen = new Set([...(kitchenSeen || []), ...ids]);
 }
@@ -2957,6 +3043,10 @@ async function onClick(e) {
     case 'k-all': kitchenAllDone(el.dataset.id); break;
     case 'k-undo': kitchenUndo(el.dataset.id); break;
     case 'k-sound': enableSound(); break;
+    case 'k-station': setMyStation(el.dataset.st); break;
+    case 'st-add': if (locked()) break; askStationName(); break;
+    case 'st-rename': if (locked()) break; askStationName((state.kitchen.stations || []).find(x => x.id === el.dataset.id)); break;
+    case 'st-del': if (locked()) break; askStationDelete(el.dataset.id); break;
     case 'k-only': setKitchenOnly(el.dataset.on === '1'); break;
     case 'hist-day': state.histDay = el.dataset.day || null; render(); break;
     case 'hist-method': state.histMethod = el.dataset.m; render(); break;
@@ -3019,6 +3109,7 @@ function onInput(e) {
 
 function onChange(e) {
   const t = e.target;
+  if (t.classList && t.classList.contains('st-prod')) { if (!locked()) toggleStationProduct(t.dataset.st, t.dataset.pid, t.checked); return; }
   if (t.dataset.field && t.dataset.id) {
     updateProductField(t.dataset.id, t.dataset.field, t.type === 'checkbox' ? t.checked : t.value, t);
   }
@@ -3350,7 +3441,7 @@ function refreshFromRemote() {
   if (v('edition')) state.edition = v('edition');
   state.editions = v('editions') || [];
   const pr = v('printing'); state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
-  const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled) };
+  const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [] };
   state.fiscal = v('fiscal') || null;
   state.profiles = v('profiles') || [];
   state.ticketText = v('ticketText') || null;
@@ -3413,7 +3504,7 @@ async function loadBusiness() {
     state.ticketText = (await db.kvGet('ticketText')) || null;
     state.profileId = null;     // con perfiles, al abrir siempre se elige quién está
     const kc = await db.kvGet('kitchen');
-    state.kitchen = { enabled: !!(kc && kc.enabled) };
+    state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [] };
     state.kitchenOnly = state.kitchen.enabled && localGet('caja-cocina-' + state.business.id) === '1';
     if (state.kitchenOnly) state.view = 'kitchen';
     const days = await db.kvGet('days');
