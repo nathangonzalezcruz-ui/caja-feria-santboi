@@ -11,14 +11,17 @@ const dayF = new Intl.DateTimeFormat('en-CA', { timeZone: TZS, year: 'numeric', 
 export function computeStats(sales, expenses, products, days, scope = null) {
   const inScope = s => !scope || s.dayId === scope.dayId;
   const all = sales.filter(inScope);
-  const valid = all.filter(s => s.status !== 'void');
-  const voided = all.filter(s => s.status === 'void');
+  const validAll = all.filter(s => s.status !== 'void');           // con ajustes de cierre (dinero)
+  const valid = validAll.filter(s => !s.adjust);                     // solo ventas de verdad
+  const voided = all.filter(s => s.status === 'void' && !s.adjust);
+  const adjustCents = validAll.filter(s => s.adjust).reduce((a, s) => a + s.totalCents, 0);
   const sum = (l, f) => l.reduce((a, x) => a + f(x), 0);
-  const income = sum(valid, s => s.totalCents);
+  const income = sum(validAll, s => s.totalCents);
   const tips = sum(valid, s => s.tipCents || 0);
   const units = sum(valid, s => s.items.reduce((a, i) => a + i.qty, 0));
-  const pays = valid.flatMap(paysOf);
+  const pays = validAll.flatMap(paysOf);
   const cash = pays.filter(p => p.method === 'cash'), card = pays.filter(p => p.method === 'card');
+  const nReal = m => valid.flatMap(paysOf).filter(p => p.method === m).length;
   const splitCount = valid.filter(s => s.method === 'split').length;
 
   // Por hora (hora de España)
@@ -39,7 +42,7 @@ export function computeStats(sales, expenses, products, days, scope = null) {
   // Por jornada (solo en toda la feria)
   const byDay = [...days].sort((a, b) => a.openedAt.localeCompare(b.openedAt)).map((d, i) => {
     const l = sales.filter(s => s.dayId === d.id && s.status !== 'void');
-    return { id: d.id, n: i + 1, openedAt: d.openedAt, closedAt: d.closedAt, count: l.length, income: sum(l, s => s.totalCents), tips: sum(l, s => s.tipCents || 0),
+    return { id: d.id, n: i + 1, openedAt: d.openedAt, closedAt: d.closedAt, count: l.filter(s => !s.adjust).length, income: sum(l, s => s.totalCents), tips: sum(l, s => s.tipCents || 0),
       cash: sum(l.flatMap(paysOf).filter(p => p.method === 'cash'), p => p.amountCents), card: sum(l.flatMap(paysOf).filter(p => p.method === 'card'), p => p.amountCents), diff: d.closedAt ? d.diffCents : null };
   });
 
@@ -82,11 +85,11 @@ export function computeStats(sales, expenses, products, days, scope = null) {
   const freeUnits = sum(valid, s => s.items.filter(i => i.special && i.unitPriceCents === 0).reduce((a, i) => a + i.qty, 0));
   return {
     discount, discountedUnits, freeUnits,
-    count: valid.length, income, tips, units, avg: valid.length ? Math.round(income / valid.length) : null, median, itemsPerOrder,
+    count: valid.length, income, adjustCents, tips, units, avg: valid.length ? Math.round((income - adjustCents) / valid.length) : null, median, itemsPerOrder,
     maxOrder: sizes.length ? sizes[sizes.length - 1] : null,
     voidCount: voided.length, voidAmount: sum(voided, s => s.totalCents),
-    cash: { n: cash.length, income: sum(cash, p => p.amountCents), tips: sum(cash, p => p.tipCents || 0) },
-    card: { n: card.length, income: sum(card, p => p.amountCents) }, splitCount,
+    cash: { n: nReal('cash'), income: sum(cash, p => p.amountCents), tips: sum(cash, p => p.tipCents || 0) },
+    card: { n: nReal('card'), income: sum(card, p => p.amountCents) }, splitCount,
     hours, peak, byDay, productRows, notSold, servedRows,
     cost: { known: knownCost, missingUnits: missingCostUnits, complete: missingCostUnits === 0 && productRows.length > 0,
       grossMargin: missingCostUnits === 0 ? income - knownCost : null },

@@ -692,3 +692,6 @@ body { padding-top: var(--alert-h, 0px); }
 .edit-sub { margin: 14px 0 6px; font-size: 16px; }
 button.amount-box { display: flex; width: 100%; text-align: left; font: inherit; cursor: pointer; border: 2px solid var(--line); }
 button.amount-box.active { border-color: var(--ink); }
+.close-row.clickable, .day-totals.clickable { cursor: pointer; }
+.close-row.clickable:active, .day-totals.clickable:active { background: #f1eee6; }
+.day-totals .link, .close-row .link { color: var(--green-dark, #1d6b45); font-weight: 700; text-decoration: underline; }
