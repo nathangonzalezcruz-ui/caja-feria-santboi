@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.31.1 · cocina lo ve todo';
+export const APP_VERSION = '0.32.0 · datos por horas';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2590,20 +2590,52 @@ function renderServed(st) {
 }
 
 // ---------- Estadísticas ----------
+/** Fecha y hora local en el formato de <input type="datetime-local">. */
+function localInput(ms) { const d = new Date(ms); const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; }
+function quickPeriod(h) {
+  const now = Date.now();
+  if (h === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); const e = new Date(d); e.setDate(e.getDate() + 1); return { from: localInput(d), to: localInput(e) }; }
+  return { from: localInput(now - (+h) * 3600000), to: localInput(now + 60000) };
+}
+/** Por defecto: la jornada elegida (o la abierta) de principio a fin, en horas enteras. */
+function defaultPeriod() {
+  const d = (state.statsScope && state.days.find(x => x.id === state.statsScope)) || currentDay() || [...state.days].sort((a, b) => b.openedAt.localeCompare(a.openedAt))[0];
+  if (!d) return quickPeriod('today');
+  const from = new Date(d.openedAt); from.setMinutes(0, 0, 0);
+  const end = d.closedAt ? Date.parse(d.closedAt) : Date.now();
+  const to = new Date(end); to.setMinutes(0, 0, 0); to.setHours(to.getHours() + 1);
+  return { from: localInput(from), to: localInput(to) };
+}
 function renderStats() {
   if (!state.salesLoaded) return '<div class="loading">Calculando…</div>';
   const days = [...state.days].sort((a, b) => a.openedAt.localeCompare(b.openedAt));
   if (state.statsScope && !days.some(d => d.id === state.statsScope)) state.statsScope = null;
-  const scope = state.statsScope ? { dayId: state.statsScope } : null;
-  const st = computeStats(state.sales, state.expenses, state.products, state.days, scope);
+  const per = state.statsPeriod;
+  const scope = !per && state.statsScope ? { dayId: state.statsScope } : null;
+  const perFrom = per ? Date.parse(per.from) : 0, perTo = per ? Date.parse(per.to) : 0;
+  const inPer = s => { const t = Date.parse(s.createdAt); return t >= perFrom && t < perTo; };
+  const st = per ? computeStats(state.sales.filter(inPer), [], state.products, state.days, null)
+    : computeStats(state.sales, state.expenses, state.products, state.days, scope);
+  const limited = !!(scope || per);
   const dayName = d => `Jornada ${days.indexOf(d) + 1} · ${dayLabel(dayKey(d.openedAt)).split(',')[0]}`;
   const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
   const filters = `
     <div class="day-filter stats-filter">
-      <button class="chip-btn ${!scope ? 'sel' : ''}" data-action="stats-scope" data-id="">Toda la feria</button>
+      <button class="chip-btn ${!scope && !per ? 'sel' : ''}" data-action="stats-scope" data-id="">Toda la feria</button>
       ${days.map(d => `<button class="chip-btn ${scope && scope.dayId === d.id ? 'sel' : ''}" data-action="stats-scope" data-id="${d.id}">${esc(dayName(d))}${d.closedAt ? '' : ' (abierta)'}</button>`).join('')}
-    </div>`;
-  if (!st.count) return `<div class="stats">${filters}<p class="empty">Todavía no hay ventas válidas${scope ? ' en esta jornada' : ''} en «${esc(state.edition.name)}».</p>${renderCompare(st)}</div>`;
+      <button class="chip-btn ${per ? 'sel' : ''}" data-action="stats-period">🕒 Elegir horas</button>
+    </div>
+    ${per ? `<div class="period-box">
+      <label><span>Desde</span><input type="datetime-local" id="perFrom" value="${esc(per.from)}" step="60"></label>
+      <label><span>Hasta</span><input type="datetime-local" id="perTo" value="${esc(per.to)}" step="60"></label>
+      <div class="period-quick">
+        <button class="btn small" data-action="period-quick" data-h="1">Última hora</button>
+        <button class="btn small" data-action="period-quick" data-h="2">Últimas 2 h</button>
+        <button class="btn small" data-action="period-quick" data-h="today">Hoy</button>
+      </div>
+      ${perTo <= perFrom ? '<p class="warn-text">«Hasta» tiene que ser después de «Desde».</p>' : ''}
+    </div>` : ''}`;
+  if (!st.count) return `<div class="stats">${filters}<p class="empty">${per ? 'No hay ventas válidas en esas horas.' : `Todavía no hay ventas válidas${scope ? ' en esta jornada' : ''} en «${esc(state.edition.name)}».`}</p>${renderCompare(st)}</div>`;
 
   const tile = (label, value, sub = '') => `<div class="kpi"><span class="kpi-l">${label}</span><span class="kpi-v">${value}</span>${sub ? `<span class="kpi-s">${sub}</span>` : ''}</div>`;
   const kpis = `
@@ -2652,7 +2684,7 @@ function renderStats() {
   // Por jornada (solo toda la feria)
   const dayRows = st.byDay.filter(d => d.count || d.closedAt);
   const maxD = Math.max(...dayRows.map(d => d.income), 1);
-  const byDay = !scope && dayRows.length ? `
+  const byDay = !limited && dayRows.length ? `
     <section class="card">
       <h2>Ventas por jornada</h2>
       <div class="hbars">
@@ -2687,7 +2719,7 @@ function renderStats() {
               <small>${sortKey === 'units' ? formatEuros(r.income) : `${r.units} ud. · ${Math.round(r.share * 100)} %`}</small></span>
           </div>`).join('')}
       </div>
-      ${st.notSold.length ? `<p class="hint">Sin ventas${scope ? ' en esta jornada' : ''}: ${esc(st.notSold.join(', '))}.</p>` : ''}
+      ${st.notSold.length ? `<p class="hint">Sin ventas${per ? ' en esas horas' : scope ? ' en esta jornada' : ''}: ${esc(st.notSold.join(', '))}.</p>` : ''}
     </section>`;
 
   // Costes y beneficio
@@ -2701,10 +2733,10 @@ function renderStats() {
         <div><dt>Margen bruto estimado</dt><dd>${c.grossMargin !== null ? formatEuros(c.grossMargin) : '—'}</dd></div>
       </dl>
       ${c.complete ? '' : `<p class="warn-box">Falta el coste por unidad de: <strong>${esc(st.productRows.filter(p => p.missingCostUnits).map(p => p.name).join(', '))}</strong>. Sin él, el margen no se puede calcular entero. Ponlos en Ajustes → Carta (solo cuenta para ventas nuevas).</p>`}
-      <dl class="cash-sum">
+      ${per ? '<p class="hint">Por horas no se restan los gastos: son de la jornada o de toda la feria.</p>' : `<dl class="cash-sum">
         <div><dt>${scope ? 'Gastos de caja de esta jornada' : 'Gastos reales apuntados (socios + caja)'}</dt><dd>− ${formatEuros(st.realExpenses)}</dd></div>
         ${scope ? '' : `<div class="change"><dt>Beneficio real (con propinas)</dt><dd class="${st.income + st.tips - st.realExpenses < 0 ? 'neg' : ''}">${formatEuros(st.income + st.tips - st.realExpenses)}</dd></div>`}
-      </dl>
+      </dl>`}
       <p class="hint">El <strong>beneficio real</strong> (el del reparto) usa los gastos apuntados en «Gastos». El <strong>coste por unidad</strong> solo sirve para ver qué productos dejan más margen: no se resta otra vez, para no contar dos veces lo mismo.${scope ? ' Los gastos de los socios son de toda la feria y no se asignan a una jornada.' : ''}</p>
     </section>`;
 
@@ -2943,7 +2975,9 @@ async function onClick(e) {
     case 'tt-cancel': state.ticketTextForm = null; render(); break;
     case 'tt-save': if (locked()) break; saveTicketText(); break;
     case 'reprint': { const s = state.sales.find(x => x.id === el.dataset.id) || (state.lastSale && state.lastSale.id === el.dataset.id ? state.lastSale : null); if (s) printSale(s, false); break; }
-    case 'stats-scope': state.statsScope = el.dataset.id || null; render(); break;
+    case 'stats-scope': state.statsScope = el.dataset.id || null; state.statsPeriod = null; render(); break;
+    case 'stats-period': if (state.statsPeriod) { state.statsPeriod = null; render(); break; } state.statsPeriod = defaultPeriod(); render(); break;
+    case 'period-quick': state.statsPeriod = quickPeriod(el.dataset.h); render(); break;
     case 'comp-edit': startCompEdit(el.dataset.id); break;
     case 'line-price': startLinePrice(el.dataset.id); break;
     case 'open-biz': openBusiness(el.dataset.id); break;
@@ -3111,6 +3145,7 @@ function onInput(e) {
 
 function onChange(e) {
   const t = e.target;
+  if ((t.id === 'perFrom' || t.id === 'perTo') && state.statsPeriod) { if (t.value) state.statsPeriod = { ...state.statsPeriod, [t.id === 'perFrom' ? 'from' : 'to']: t.value }; render(); return; }
   if (t.classList && t.classList.contains('st-prod')) { if (!locked()) toggleStationProduct(t.dataset.st, t.dataset.pid, t.checked); return; }
   if (t.dataset.field && t.dataset.id) {
     updateProductField(t.dataset.id, t.dataset.field, t.type === 'checkbox' ? t.checked : t.value, t);

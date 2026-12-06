@@ -684,3 +684,8 @@ body { padding-top: var(--alert-h, 0px); }
 .k-stations { display: flex; gap: 8px; margin-bottom: 10px; }
 .k-stations .seg-btn { flex: 1; min-height: 52px; font-size: 18px; font-weight: 800; border-radius: 12px; border: 2px solid var(--line); background: var(--bg); color: var(--ink); }
 .k-stations .seg-btn.sel { background: var(--ink); color: #fff; border-color: var(--ink); }
+.period-box { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 0 0 12px; }
+.period-box label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
+.period-box input { min-height: 44px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; }
+.period-quick { display: flex; gap: 6px; flex-wrap: wrap; }
+.period-box .warn-text { width: 100%; margin: 0; }
