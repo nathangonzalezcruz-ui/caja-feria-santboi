@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.31.0 · varias cocinas';
+export const APP_VERSION = '0.31.1 · cocina lo ve todo';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -951,6 +951,8 @@ function lineStation(it) {
   if (comps.length && comps.every(x => x === comps[0])) return comps[0];
   return MAIN_ST;
 }
+/** ¿Esta línea se ve en la cocina «st»? La principal lo ve todo; las otras, solo lo suyo. */
+const inStation = (l, st) => st === MAIN_ST || lineSt(l) === st;
 const lineSt = l => l.st && (state.kitchen.stations || []).some(x => x.id === l.st) ? l.st : MAIN_ST;
 function myStation() {
   const st = localGet('caja-cocina-puesto-' + state.business.id);
@@ -964,7 +966,7 @@ function renderStationsBlock() {
   return `
     <div class="stations">
       <h3>Cocinas</h3>
-      <p class="hint">Si hay más de una (por ejemplo, una para los pinchos), cada pantalla de cocina elige cuál es y solo ve lo suyo. Lo que no marques va a «Cocina».</p>
+      <p class="hint">Por ejemplo, una pantalla solo para los pinchos. «Cocina» sigue viéndolo todo; la otra ve solo los productos que marques. Lo que se tacha en una se tacha también en la otra.</p>
       ${extra.map(st => `
         <div class="station-box">
           <div class="st-head"><strong>👨‍🍳 ${esc(st.name)}</strong>
@@ -1015,7 +1017,7 @@ function renderKitchen() {
   if (!state.kitchen.enabled) return '<p class="empty">La pantalla de cocina está desactivada en Ajustes.</p>';
   if (!state.salesLoaded) return '<div class="loading">Cargando comandas…</div>';
   const me = myStation(), sts = stations();
-  const mine = s => s.kitchen.lines.filter(l => lineSt(l) === me);
+  const mine = s => s.kitchen.lines.filter(l => inStation(l, me));
   const all = kitchenOrders().filter(s => mine(s).length);
   const pending = all.filter(s => mine(s).some(l => !l.done)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const doneAt = s => (s.kitchen.stDone && s.kitchen.stDone[me]) || s.kitchen.doneAt || s.createdAt;
@@ -1066,8 +1068,8 @@ function kitchenSettle(k) {
 function kitchenToggleLine(id, i) {
   kitchenPatch(id, k => { const l = k.lines.find(x => x.i === i); if (l) l.done = !l.done; return kitchenSettle(k); });
 }
-function kitchenAllDone(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (lineSt(l) === me) l.done = true; }); return kitchenSettle(k); }); }
-function kitchenUndo(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (lineSt(l) === me) l.done = false; }); return kitchenSettle(k); }); }
+function kitchenAllDone(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me)) l.done = true; }); return kitchenSettle(k); }); }
+function kitchenUndo(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me)) l.done = false; }); return kitchenSettle(k); }); }
 
 // Sonido de comanda nueva (el navegador exige un toque para activar el audio).
 let kitchenAudio = null, kitchenSeen = null, kitchenTimer = null, wakeLock = null;
@@ -1090,7 +1092,7 @@ function beep() {
 function kitchenNoteSeen() {
   if (!state.kitchen.enabled) return;
   const me = myStation();
-  const ids = kitchenOrders().filter(s => s.kitchen.lines.some(l => lineSt(l) === me && !l.done)).map(s => s.id);
+  const ids = kitchenOrders().filter(s => s.kitchen.lines.some(l => inStation(l, me) && !l.done)).map(s => s.id);
   if (kitchenSeen && state.view === 'kitchen' && ids.some(id => !kitchenSeen.has(id))) { beep(); }
   kitchenSeen = new Set([...(kitchenSeen || []), ...ids]);
 }
