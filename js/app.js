@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.33.0 · editar cierre de caja';
+export const APP_VERSION = '0.34.0 · editar cierre y forma de pago';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2919,7 +2919,7 @@ function renderSaleDetail() {
       <dl class="cash-sum">
         ${s.discountCents ? `<div><dt>Descuentos aplicados</dt><dd>− ${formatEuros(s.discountCents)}</dd></div>` : ''}
         <div><dt>Total productos</dt><dd>${formatEuros(s.totalCents)}</dd></div>
-        <div><dt>Método de pago</dt><dd>${methodLabel(s.method)}</dd></div>
+        <div><dt>Método de pago</dt><dd>${methodLabel(s.method)}${s.methodFix ? ` <small>(cambiado: antes ${methodLabel(s.methodFix.from)})</small>` : ''}</dd></div>
         ${s.method === 'split' ? s.payments.map((p, i) => `<div><dt>Parte ${i + 1} · ${methodLabel(p.method)}</dt><dd>${formatEuros(p.amountCents)}${p.method === 'cash' ? ` <small>(entregó ${formatEuros(p.cashGivenCents)}, cambio ${formatEuros(p.changeCents)})</small>` : ''}</dd></div>`).join('') : ''}
         ${s.method === 'cash' ? `
         <div><dt>Efectivo entregado</dt><dd>${formatEuros(s.cashGivenCents)}</dd></div>
@@ -2928,6 +2928,7 @@ function renderSaleDetail() {
       </dl>
       <p class="muted small">Identificador: ${esc(s.id)}</p>
       ${state.printing.enabled ? `<button class="btn full" data-action="reprint" data-id="${esc(s.id)}">🖨 Imprimir ticket${saleNeedsTicket(s) ? '' : ' (no lleva comida)'}</button>` : ''}
+      ${!isVoid && !locked() && (s.method === 'cash' || s.method === 'card') ? `<button class="btn full" data-action="sale-method" data-id="${esc(s.id)}">${s.method === 'card' ? '💶 Se pagó en efectivo: cambiar a efectivo' : '💳 Se pagó con tarjeta: cambiar a tarjeta'}</button>` : ''}
       ${isVoid ? '' : `<button class="btn danger full" data-action="void-sale" data-id="${esc(s.id)}">Anular esta venta</button>`}
     </div>
   </div>`;
@@ -2947,6 +2948,37 @@ function renderModal(m) {
   </div>`;
 }
 
+/** Corrige cómo se pagó una venta (efectivo ↔ tarjeta). Solo encargado. */
+function askChangeMethod(id) {
+  const s = state.sales.find(x => x.id === id);
+  if (!s || s.status === 'void' || locked()) return;
+  const to = s.method === 'card' ? 'cash' : 'card';
+  state.modal = { title: `¿Cambiar a ${methodLabel(to).toLowerCase()}?`, confirmLabel: 'Sí, cambiar',
+    html: `<p>Pedido ${s.orderNo ?? shortId(s.id)} · <strong>${formatEuros(s.totalCents + (s.tipCents || 0))}</strong> · ${timeLabel(s.createdAt)}</p>
+      <p>Pasará de <strong>${methodLabel(s.method)}</strong> a <strong>${methodLabel(to)}</strong>. Cambian los totales de efectivo y tarjeta del día, los datos y el Excel.</p>
+      ${to === 'card' ? '<p class="hint">Solo es un apunte: no cobra nada en el datáfono.</p>' : ''}`,
+    onConfirm: async () => {
+      state.modal = null;
+      const fix = { from: s.method, at: new Date().toISOString(), by: currentProfile() ? currentProfile().name : null };
+      const total = s.totalCents + (s.tipCents || 0);
+      const patch = to === 'cash' ? { method: 'cash', payments: null, cashGivenCents: total, changeCents: 0, methodFix: fix }
+        : { method: 'card', payments: null, cashGivenCents: null, changeCents: null, methodFix: fix };
+      try {
+        const u = await db.patchSale(id, () => patch);
+        const i = state.sales.findIndex(x => x.id === id);
+        if (i >= 0) state.sales[i] = u && u.id ? u : { ...state.sales[i], ...patch };
+        // Si la jornada ya está cerrada, recalcula lo esperado y el descuadre
+        const d = state.days.find(x => x.id === s.dayId);
+        if (d && d.closedAt) {
+          const sm = daySummary(d, state.sales, state.expenses);
+          Object.assign(d, { expectedCents: sm.expectedCashCents, diffCents: d.countedCents - sm.expectedCashCents, summary: sm });
+          await saveDays();
+        }
+        render(); toast(`Cambiado a ${methodLabel(to).toLowerCase()}.`);
+      } catch (err) { showError('No se ha podido cambiar: ' + err.message); render(); }
+    } };
+  render();
+}
 function askVoid(id) {
   const s = state.sales.find(x => x.id === id);
   if (!s || s.status === 'void') { toast('Esta venta ya está anulada.'); return; }
@@ -3164,6 +3196,7 @@ async function onClick(e) {
     }
     case 'close-sale': state.openSaleId = null; render(); break;
     case 'void-sale': askVoid(el.dataset.id); break;
+    case 'sale-method': askChangeMethod(el.dataset.id); break;
     case 'modal-cancel': state.modal = null; render(); break;
     case 'modal-confirm': { const m = state.modal; if (m && m.onConfirm) m.onConfirm(); break; }
     case 'partner-add': case 'partner-remove': case 'partner-equal': case 'partner-discard': case 'partner-save': partnerAction(a, el); break;
