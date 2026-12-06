@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.29.0 · perfiles (caja y encargado)';
+export const APP_VERSION = '0.30.0 · texto del ticket';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -455,7 +455,7 @@ async function printSale(sale, auto) {
   state.printStatus = { saleId: sale.id, kind: 'printing' };
   render();
   try {
-    await printer.send(printer.buildTicket(sale, { title: state.business.name, fiscal: sale.fiscal || null }));
+    await printer.send(printer.buildTicket(sale, { title: state.business.name, fiscal: sale.fiscal || null, header: state.ticketText }));
     state.printStatus = { saleId: sale.id, kind: 'ok' };
     if (!auto) toast(`Ticket del pedido ${sale.orderNo ?? ''} impreso.`);
   } catch (err) {
@@ -477,7 +477,7 @@ async function connectPrinter(mode) {
   state.printBusy = false; render();
 }
 async function testPrint() {
-  try { await printer.send(printer.buildTestTicket({ title: state.business.name })); toast('Ticket de prueba enviado.'); }
+  try { await printer.send(printer.buildTestTicket({ title: state.business.name, header: state.ticketText })); toast('Ticket de prueba enviado.'); }
   catch (err) { toast('No se ha podido imprimir: ' + err.message, 'error'); }
 }
 function renderPrintStatus(s) {
@@ -850,6 +850,42 @@ function renderFiscalCard() {
         ${ready ? '<p class="hint">✓ Cada venta lleva su número de factura (F' + new Date().getFullYear() + '-000001, 000002…). No se repite ni vuelve a empezar.</p>' : '<p class="warn-text">⚠ Faltan datos: hasta que estén nombre, NIF e IVA, las ventas no llevan número de factura.</p>'}
         <button class="btn full" data-action="fiscal-edit">${f.name ? 'Cambiar datos fiscales' : 'Poner datos fiscales'}</button>` : '<p class="hint">El papel se imprime como «Justificante de pedido».</p>'}
     </section>`;
+}
+/** Texto del ticket normal (justificante): título, líneas debajo y despedida. */
+function renderTicketTextCard() {
+  if (!state.printing.enabled) return '';
+  const t = state.ticketText || {};
+  const f = state.ticketTextForm;
+  const title = t.title || state.business.name;
+  if (f) return `
+    <section class="card ticket-text-card">
+      <h2>✏️ Texto del ticket</h2>
+      <label class="fld"><span>Título (en grande)</span><input type="text" id="tt_title" maxlength="32" value="${esc(f.title ?? '')}" placeholder="${esc(state.business.name)}"></label>
+      <label class="fld"><span>Líneas debajo del título (una por línea)</span><textarea id="tt_lines" rows="4" placeholder="Ej.: nombre, NIF, dirección, teléfono, Instagram…">${esc(f.lines ?? '')}</textarea></label>
+      <label class="fld"><span>Mensaje del final</span><input type="text" id="tt_footer" maxlength="40" value="${esc(f.footer ?? '')}" placeholder="¡Gracias!"></label>
+      <div class="btn-row"><button class="btn" data-action="tt-cancel">Cancelar</button><button class="btn primary" data-action="tt-save">Guardar</button></div>
+    </section>`;
+  const lines = (t.lines || '').split('\n').map(x => x.trim()).filter(Boolean);
+  return `
+    <section class="card ticket-text-card">
+      <h2>✏️ Texto del ticket</h2>
+      <p class="hint">Lo que sale arriba y abajo del ticket normal${state.fiscal && state.fiscal.enabled ? ' (con la factura simplificada activada, arriba salen los datos fiscales)' : ''}.</p>
+      <div class="ticket-mini">
+        <div class="tm-title">${esc(title.toUpperCase())}</div>
+        ${lines.map(l => `<div>${esc(l)}</div>`).join('')}
+        <div>Justificante de pedido</div>
+        <div class="tm-sep">· pedido, hora y productos ·</div>
+        <div>${esc(t.footer || '¡Gracias!')}</div>
+      </div>
+      <button class="btn full" data-action="tt-edit">Cambiar el texto del ticket</button>
+    </section>`;
+}
+async function saveTicketText() {
+  const g = k => (document.getElementById('tt_' + k) || {}).value ?? '';
+  state.ticketText = { title: g('title').trim(), lines: g('lines').split('\n').map(x => x.trim()).filter(Boolean).join('\n'), footer: g('footer').trim() };
+  state.ticketTextForm = null;
+  await db.kvSet('ticketText', state.ticketText);
+  render(); toast('Texto del ticket guardado.');
 }
 async function saveFiscal(patch) {
   state.fiscal = { ...(state.fiscal || {}), ...patch };
@@ -1491,10 +1527,10 @@ function renderSettings() {
   const sec = SETTINGS_SECTIONS.some(([k]) => k === state.setSec) ? state.setSec : 'carta';
   // (solo para las pruebas automáticas: ?all-sections muestra todas las secciones a la vez)
   const all = /all-sections/.test(location.search);
-  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderFiscalCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderProfilesCard() + renderDataCard()
+  const body = all ? (sec === 'gastos' ? renderExpenses() : '') + renderCartaCard() + renderPartnersCard() + renderPrintCard() + renderTicketTextCard() + renderFiscalCard() + renderKitchenCard() + renderExcelCard() + renderEditionCard() + renderProfilesCard() + renderDataCard()
     : sec === 'gastos' ? renderExpenses()
     : sec === 'socios' ? renderPartnersCard()
-    : sec === 'tickets' ? renderPrintCard() + renderFiscalCard() + renderKitchenCard()
+    : sec === 'tickets' ? renderPrintCard() + renderTicketTextCard() + renderFiscalCard() + renderKitchenCard()
     : sec === 'feria' ? renderExcelCard() + renderEditionCard()
     : sec === 'datos' ? renderProfilesCard() + renderDataCard()
     : renderCartaCard();
@@ -2816,6 +2852,9 @@ async function onClick(e) {
     case 'print-pref-width': printer.setPrefs({ width: +el.dataset.v }); render(); break;
     case 'print-pref-plain': printer.setPrefs({ plain: el.dataset.v === '1' }); render(); break;
     case 'print-test': testPrint(); break;
+    case 'tt-edit': if (locked()) break; state.ticketTextForm = { ...(state.ticketText || {}) }; render(); break;
+    case 'tt-cancel': state.ticketTextForm = null; render(); break;
+    case 'tt-save': if (locked()) break; saveTicketText(); break;
     case 'reprint': { const s = state.sales.find(x => x.id === el.dataset.id) || (state.lastSale && state.lastSale.id === el.dataset.id ? state.lastSale : null); if (s) printSale(s, false); break; }
     case 'stats-scope': state.statsScope = el.dataset.id || null; render(); break;
     case 'comp-edit': startCompEdit(el.dataset.id); break;
@@ -3032,7 +3071,7 @@ function resetBusinessState() {
     salesCount: 0, sales: [], salesLoaded: false, histDay: null, histMethod: 'all', openSaleId: null, modal: null, voiding: false,
     exporting: false, partnerDetail: null, excelPreview: null, statsScope: null, statsSort: 'income', edition: null, editions: [],
     compEdit: null, choicePick: null, compareWith: null, linePrice: null, partners: [], partnersForm: null, days: [], dayForm: null, expenses: [],
-    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, profiles: [], profileId: null, pinPad: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
+    me: null, expenseForm: null, expenseEdit: null, codeForm: null, syncPending: false, sortingGrid: false, fiscal: null, fiscalForm: null, profiles: [], profileId: null, pinPad: null, ticketText: null, ticketTextForm: null, printing: { enabled: false, always: false }, printStatus: null, printBusy: false, kitchen: { enabled: false }, kitchenOnly: false,
   });
 }
 
@@ -3315,6 +3354,7 @@ function refreshFromRemote() {
   const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled) };
   state.fiscal = v('fiscal') || null;
   state.profiles = v('profiles') || [];
+  state.ticketText = v('ticketText') || null;
   if (state.profileId && !currentProfile()) state.profileId = null;
   if (locked() && !LOCKED_VIEWS.includes(state.view)) state.view = 'sell';
   if (!state.kitchen.enabled && state.view === 'kitchen') { state.view = 'sell'; state.kitchenOnly = false; }
@@ -3371,6 +3411,7 @@ async function loadBusiness() {
     state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
     state.fiscal = (await db.kvGet('fiscal')) || null;
     state.profiles = (await db.kvGet('profiles')) || [];
+    state.ticketText = (await db.kvGet('ticketText')) || null;
     state.profileId = null;     // con perfiles, al abrir siempre se elige quién está
     const kc = await db.kvGet('kitchen');
     state.kitchen = { enabled: !!(kc && kc.enabled) };

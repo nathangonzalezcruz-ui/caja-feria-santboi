@@ -666,3 +666,10 @@ body { padding-top: var(--alert-h, 0px); }
 .profile-list .p-role { font-weight: 400; color: var(--muted, #666); font-size: 12px; }
 .profile-list .p-acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .radio { display: flex; gap: 8px; align-items: center; padding: 6px 0; }
+.ticket-mini { margin: 10px auto 12px; max-width: 280px; background: #fffefa; border: 1px dashed #c9c2b4; border-radius: 6px; padding: 12px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; text-align: center; color: #1b1b1b; line-height: 1.5; }
+.ticket-mini .tm-title { font-size: 20px; font-weight: 800; margin-bottom: 6px; word-break: break-word; }
+.ticket-mini .tm-sep { color: #888; margin: 6px 0; font-size: 12px; }
+.ticket-text-card textarea { width: 100%; font: inherit; padding: 10px; border: 1px solid #d6d0c4; border-radius: 10px; box-sizing: border-box; }
+.ticket-text-card .fld { display: block; margin: 8px 0; }
+.ticket-text-card .fld span { display: block; font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+.ticket-text-card .fld input, .ticket-text-card textarea { width: 100%; min-height: 46px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; font-size: 16px; background: #fff; color: #111; -webkit-text-fill-color: #111; box-sizing: border-box; }

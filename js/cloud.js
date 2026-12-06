@@ -13,7 +13,7 @@ const EMAIL_DOMAIN = 'negocios.caja-feria-santboi.app';
 export const emailFor = bizId => `${bizId}@${EMAIL_DOMAIN}`;
 
 // Claves que se comparten con los demás aparatos. El resto (pedido en curso, etc.) se queda en el aparato.
-export const SHARED_KEYS = new Set(['products', 'partners', 'expenses', 'days', 'edition', 'editions', 'printing', 'kitchen', 'catalogVersion', 'orderSeq', 'fiscal', 'invoiceSeq', 'profiles']);
+export const SHARED_KEYS = new Set(['products', 'partners', 'expenses', 'days', 'edition', 'editions', 'printing', 'kitchen', 'catalogVersion', 'orderSeq', 'fiscal', 'invoiceSeq', 'profiles', 'ticketText']);
 const COLLECTION_KEYS = { expenses: 'expenses', days: 'days' };   // listas guardadas elemento a elemento
 const CHUNK = 250;                                               // ventas por documento al archivar una feria
 

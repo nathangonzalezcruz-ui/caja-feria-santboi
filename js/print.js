@@ -71,7 +71,7 @@ const hourOnly = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Mad
 const madrid = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
 /** Construye los bytes del ticket de una venta. */
-export function buildTicket(sale, { title, width = getPrefs().width, plain = getPrefs().plain, fiscal = sale.fiscal || null } = {}) {
+export function buildTicket(sale, { title, width = getPrefs().width, plain = getPrefs().plain, fiscal = sale.fiscal || null, header = null } = {}) {
   const LINE = lineWidth(width);
   const b = [];
   const add = arr => { for (const x of arr) b.push(x); };
@@ -90,7 +90,11 @@ export function buildTicket(sale, { title, width = getPrefs().width, plain = get
     add(cmd.align(0)); text('-'.repeat(LINE) + '\n'); add(cmd.align(1));
     add(cmd.bold(true)); text(sale.invoiceNo ? 'FACTURA SIMPLIFICADA\n' + 'N.\u00ba ' + sale.invoiceNo + '\n' : 'JUSTIFICANTE DE PEDIDO\n'); add(cmd.bold(false));
   } else {
-    add(cmd.bold(true)); add(cmd.size(2, 2)); text((title || '').toUpperCase() + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+    const head = ((header && header.title) || title || '').toUpperCase();
+    const big = head.length <= Math.floor(LINE / 3) ? 3 : 2;
+    add(cmd.bold(true)); add(cmd.size(big, big)); text(head + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+    const extra = header && header.lines ? header.lines.split('\n').map(x => x.trim()).filter(Boolean) : [];
+    if (extra.length) { add(cmd.feed(1)); for (const l of extra) text(l + '\n'); }
     text('Justificante de pedido\n');
   }
   text(dateOnly(sale.createdAt) + '\n');
@@ -120,17 +124,17 @@ export function buildTicket(sale, { title, width = getPrefs().width, plain = get
   }
   const meth = sale.method === 'split' ? `Pagado entre ${sale.payments.length}` : sale.method === 'card' ? 'Pagado con tarjeta' : 'Pagado en efectivo';
   text(meth + '\n');
-  add(cmd.align(1)); text('\n¡Gracias!\n');
+  add(cmd.align(1)); text('\n' + ((header && header.footer) || (fiscal && fiscal.footer) || '¡Gracias!') + '\n');
   add(cmd.feed(3)); add(cmd.cut);
   return new Uint8Array(b);
 }
 
-export function buildTestTicket({ title, width, plain } = {}) {
+export function buildTestTicket({ title, width, plain, header } = {}) {
   const p = getPrefs();
   return buildTicket({
     createdAt: new Date().toISOString(), orderNo: 0, totalCents: 0, method: 'cash',
     items: [{ qty: 1, name: 'Prueba ñ á é í ó ú €', lineTotalCents: 0 }],
-  }, { title, width: width ?? p.width, plain: plain ?? p.plain });
+  }, { title, width: width ?? p.width, plain: plain ?? p.plain, header });
 }
 
 // --- Conexión ---
