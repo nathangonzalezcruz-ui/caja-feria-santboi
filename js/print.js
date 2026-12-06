@@ -66,6 +66,8 @@ const pad2 = (left, right, width) => {
   // No cabe en una línea (papel estrecho): el nombre entero arriba y el importe a la derecha debajo
   return l + '\n' + ' '.repeat(Math.max(0, width - r.length)) + r;
 };
+const dateOnly = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(new Date(iso));
+const hourOnly = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 const madrid = iso => new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
 
 /** Construye los bytes del ticket de una venta. */
@@ -91,13 +93,16 @@ export function buildTicket(sale, { title, width = getPrefs().width, plain = get
     add(cmd.bold(true)); add(cmd.size(2, 2)); text((title || '').toUpperCase() + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
     text('Justificante de pedido\n');
   }
-  text(madrid(sale.createdAt) + '\n');
+  text(dateOnly(sale.createdAt) + '\n');
   add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
+  add(cmd.align(1));
   if (sale.orderNo) {
-    add(cmd.align(1)); text('PEDIDO\n');
+    text('PEDIDO\n');
     add(cmd.size(4, 4)); add(cmd.bold(true)); text(String(sale.orderNo) + '\n'); add(cmd.bold(false)); add(cmd.size(1, 1));
-    add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
   }
+  // Hora bien visible
+  add(cmd.bold(true)); add(cmd.size(2, 2)); text(hourOnly(sale.createdAt) + '\n'); add(cmd.size(1, 1)); add(cmd.bold(false));
+  add(cmd.align(0)); text('-'.repeat(LINE) + '\n');
   add(cmd.size(1, 2));                          // productos en doble alto, fáciles de leer en cocina
   for (const i of sale.items) text(pad2(`${i.qty} x ${i.name}`, money(i.lineTotalCents), LINE) + '\n');
   add(cmd.size(1, 1));
