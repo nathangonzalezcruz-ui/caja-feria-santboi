@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.35.0 · editar efectivo y tarjeta del día';
+export const APP_VERSION = '0.35.1 · editar efectivo y tarjeta (directo)';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -1888,49 +1888,46 @@ function renderClosedResult() {
 function startEditDay(id) {
   const d = state.days.find(x => x.id === id && x.closedAt); if (!d) return;
   if (state.draft.lines.length) { toast('Cobra o cancela el pedido en curso antes de editar un cierre.', 'error'); return; }
-  const eu = c => (c / 100).toFixed(2).replace('.', ',').replace(/,00$/, '');
-  state.dayForm = { mode: 'edit', dayId: d.id, text: eu(d.countedCents), cardText: eu(d.cardCountedCents ?? (d.summary ? d.summary.cardSalesCents : 0)),
-    field: 'cash', note: d.note || '', recalc: false, saving: false };
+  state.dayForm = { mode: 'edit', dayId: d.id, text: null, cardText: null, field: 'cash', note: d.note || '', saving: false };
   render();
   if (!state.salesLoaded) loadSales().then(() => { if (state.dayForm && state.dayForm.mode === 'edit') render(); });
 }
-
-async function editedSummary(d, recalc) {
-  if (!recalc) return { sm: d.summary, expected: d.expectedCents };
-  const sales = await db.getAllSales();
-  const sm = daySummary(d, sales, state.expenses);
-  return { sm, expected: sm.expectedCashCents };
+const euText = c => (c / 100).toFixed(2).replace('.', ',').replace(/,00$/, '');
+/** Totales de efectivo y tarjeta de una jornada: según las ventas y como están ahora (con ajustes). */
+function dayMoney(d) {
+  const real = daySummary(d, state.sales.filter(x => !x.adjust), state.expenses);
+  const adj = m => { const a = state.sales.find(x => x.id === adjId(d.id, m) && x.status !== 'void'); return a ? a.totalCents : 0; };
+  return { real, cashSales: real.cashSalesCents, cardSales: real.cardSalesCents, cashNow: real.cashSalesCents + adj('cash'), cardNow: real.cardSalesCents + adj('card') };
 }
-
 function renderEditDay() {
   const f = state.dayForm; const d = state.days.find(x => x.id === f.dayId);
   if (!d) return '';
-  const counted = parseEuros(f.text);
-  const cardCounted = f.cardText ? parseEuros(f.cardText) : null;
-  const base = daySummary(d, state.sales.filter(x => !x.adjust), state.expenses);
-  const expected = base.expectedCashCents, appCard = base.cardSalesCents;
+  if (!state.salesLoaded) return '<div class="loading">Cargando…</div>';
+  const mo = dayMoney(d);
+  if (f.text === null) f.text = euText(mo.cashNow);
+  if (f.cardText === null) f.cardText = euText(mo.cardNow);
+  const cash = parseEuros(f.text), card = parseEuros(f.cardText);
+  const vs = (v, base) => v === null ? '' : v === base ? '<span class="ok-text">✓ Igual que las ventas</span>'
+    : `<span class="warn-text">${v > base ? '+' : '−'}${formatEuros(Math.abs(v - base))} respecto a las ventas</span>`;
+  const inBox = cash === null ? null : (d.openingSkipped ? 0 : d.openingCents) + cash + mo.real.cashTipsCents - mo.real.cashOutCents;
   return `
   <div class="dayscreen">
     <div class="card">
-      <div class="detail-head"><h2>Editar cierre de caja</h2><button class="btn ghost" data-action="day-edit-cancel">← Volver</button></div>
+      <div class="detail-head"><h2>Editar efectivo y tarjeta</h2><button class="btn ghost" data-action="day-edit-cancel">← Volver</button></div>
       <p class="muted">Jornada ${esc(dayLabel(dayKey(d.openedAt)))} · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</p>
-      <dl class="cash-sum">
-        <div><dt>Caja al empezar</dt><dd>${d.openingSkipped ? 'Sin contar (cuenta como 0 €)' : formatEuros(d.openingCents)}</dd></div>
-        <div class="change"><dt>Debería haber según las ventas</dt><dd>${formatEuros(expected)}</dd></div>
-      </dl>
-      <h3 class="edit-sub">💶 Efectivo</h3>
-      <button class="amount-box ${f.field !== 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="cash"><span class="ab-label">Dinero contado en la caja</span>
+      <p class="hint">Lo que escribas aquí es lo que saldrá en el historial, los datos y el Excel de este día.</p>
+      <h3 class="edit-sub">💶 Cobrado en efectivo</h3>
+      <button class="amount-box ${f.field !== 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="cash"><span class="ab-label">Efectivo de este día (sin la caja inicial)</span>
         <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></button>
-      <p class="diff-line" id="dayDiff">${counted === null ? 'Escribe el dinero contado.' : diffText(counted - expected)}</p>
-      <h3 class="edit-sub">💳 Tarjeta</h3>
-      <dl class="cash-sum"><div class="change"><dt>Cobrado con tarjeta según las ventas</dt><dd>${formatEuros(appCard)}</dd></div></dl>
-      <button class="amount-box ${f.field === 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="card"><span class="ab-label">Cobrado con tarjeta de verdad (datáfono)</span>
-        <span class="ab-value">${f.cardText ? esc(f.cardText) + ' €' : '<span class="ph">sin apuntar</span>'}</span></button>
-      ${cardCounted !== null ? `<p class="diff-line">${diffText(cardCounted - appCard).replace('La caja cuadra', 'La tarjeta cuadra')}</p>` : ''}
-      <p class="hint">Al guardar, lo que escribas aquí pasa a ser el efectivo y la tarjeta de este día en el historial, los datos y el Excel (como «Ajuste de cierre»).</p>
+      <p class="diff-line">Según las ventas: ${formatEuros(mo.cashSales)} · ${vs(cash, mo.cashSales)}</p>
+      ${inBox !== null ? `<p class="hint">Con la caja inicial (${formatEuros(d.openingSkipped ? 0 : d.openingCents)})${mo.real.cashOutCents ? ` y los gastos pagados de la caja (−${formatEuros(mo.real.cashOutCents)})` : ''}, en la caja tendría que haber <strong>${formatEuros(inBox)}</strong>.</p>` : ''}
+      <h3 class="edit-sub">💳 Cobrado con tarjeta</h3>
+      <button class="amount-box ${f.field === 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="card"><span class="ab-label">Tarjeta de este día (lo que dice el datáfono)</span>
+        <span class="ab-value">${f.cardText ? esc(f.cardText) + ' €' : '<span class="ph">0,00 €</span>'}</span></button>
+      <p class="diff-line">Según las ventas: ${formatEuros(mo.cardSales)} · ${vs(card, mo.cardSales)}</p>
       ${renderKeypad()}
-      <label class="field"><span>Nota (opcional)</span><input id="dayNote" type="text" value="${esc(f.note || '')}" placeholder="Ej.: faltan 2 € de un cambio mal dado"></label>
-      <button id="dayConfirm" class="btn primary big full" data-action="day-edit-save" ${counted === null || f.saving ? 'disabled' : ''}>Guardar cambios</button>
+      <label class="field"><span>Nota (opcional)</span><input id="dayNote" type="text" value="${esc(f.note || '')}" placeholder="Ej.: sobraban 20 € de una propina"></label>
+      <button id="dayConfirm" class="btn primary big full" data-action="day-edit-save" ${cash === null || card === null || f.saving ? 'disabled' : ''}>Guardar cambios</button>
     </div>
   </div>`;
 }
@@ -1959,34 +1956,30 @@ async function setAdjustment(d, method, cents) {
 async function saveEditDay() {
   const f = state.dayForm; if (!f || f.mode !== 'edit' || f.saving) return;
   const d = state.days.find(x => x.id === f.dayId); if (!d) return;
-  const counted = parseEuros(f.text);
-  if (counted === null) { toast('Escribe el dinero contado.', 'error'); return; }
-  const cardCounted = f.cardText ? parseEuros(f.cardText) : null;
+  const cash = parseEuros(f.text), card = parseEuros(f.cardText);
+  if (cash === null || card === null) { toast('Escribe el efectivo y la tarjeta.', 'error'); return; }
+  f.note = (document.getElementById('dayNote')?.value ?? f.note) || '';
   f.saving = true;
   const btn = document.getElementById('dayConfirm'); if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
   const before = { ...d };
   try {
-    const all = await db.getAllSales();
-    state.sales = all; state.salesLoaded = true;                    // datos frescos antes de tocar los ajustes
-    const real = all.filter(x => !x.adjust);
-    const base = daySummary(d, real, state.expenses);               // lo que dicen las ventas, sin ajustes
-    const cashAdj = counted - base.expectedCashCents;
-    const cardAdj = cardCounted === null ? 0 : cardCounted - base.cardSalesCents;
+    state.sales = await db.getAllSales(); state.salesLoaded = true;   // datos frescos antes de tocar los ajustes
+    const base = daySummary(d, state.sales.filter(x => !x.adjust), state.expenses);   // lo que dicen las ventas
+    const cashAdj = cash - base.cashSalesCents, cardAdj = card - base.cardSalesCents;
     await setAdjustment(d, 'cash', cashAdj);
     await setAdjustment(d, 'card', cardAdj);
     const sm = daySummary(d, state.sales, state.expenses);
-    const entry = { at: new Date().toISOString(), countedCents: d.countedCents, expectedCents: d.expectedCents, diffCents: d.diffCents, note: d.note || '', cardCountedCents: d.cardCountedCents ?? null };
-    Object.assign(d, { countedCents: counted, expectedCents: sm.expectedCashCents, diffCents: counted - sm.expectedCashCents, note: (f.note || '').trim(), summary: sm,
-      cardCountedCents: cardCounted, cardDiffCents: cardCounted === null ? null : cardCounted - sm.cardSalesCents,
-      cashAdjCents: cashAdj, cardAdjCents: cardAdj, appCashCents: base.expectedCashCents, appCardCents: base.cardSalesCents,
+    const entry = { at: new Date().toISOString(), countedCents: d.countedCents, expectedCents: d.expectedCents, diffCents: d.diffCents, note: d.note || '', cashAdjCents: d.cashAdjCents || 0, cardAdjCents: d.cardAdjCents || 0 };
+    Object.assign(d, { countedCents: sm.expectedCashCents, expectedCents: sm.expectedCashCents, diffCents: 0, note: f.note.trim(), summary: sm,
+      cardCountedCents: card, cardDiffCents: 0, cashAdjCents: cashAdj, cardAdjCents: cardAdj,
       editedAt: entry.at, history: [...(d.history || []), entry] });
     await saveDays();
     state.dayForm = null;
-    toast('Cierre guardado. Efectivo y tarjeta actualizados en el historial, los datos y el Excel.');
+    toast(`Guardado: efectivo ${formatEuros(cash)} · tarjeta ${formatEuros(card)}.`);
   } catch (err) {
     Object.assign(d, before);
     f.saving = false;
-    showError('No se ha podido guardar el cierre: ' + err.message);
+    showError('No se ha podido guardar: ' + err.message);
   }
   render();
 }
@@ -2012,7 +2005,7 @@ function renderDaysHistory() {
       ${closed.map(d => `
       <li class="close-row ${locked() ? '' : 'clickable'}" ${locked() ? '' : `data-action="day-edit-start" data-id="${d.id}" role="button" tabindex="0"`}>
         <span><strong>${esc(dayLabel(dayKey(d.openedAt)))}</strong> · ${timeLabel(d.openedAt)}–${timeLabel(d.closedAt)}</span>
-        <span>💶 Efectivo en caja <strong>${formatEuros(d.countedCents)}</strong> · 💳 Tarjeta <strong>${formatEuros(d.summary ? d.summary.cardSalesCents : 0)}</strong></span>
+        <span>💶 Efectivo <strong>${formatEuros(d.summary ? d.summary.cashSalesCents : 0)}</strong> · 💳 Tarjeta <strong>${formatEuros(d.summary ? d.summary.cardSalesCents : 0)}</strong> · en caja ${formatEuros(d.countedCents)}</span>
         ${d.cashAdjCents || d.cardAdjCents ? `<span class="e-edited">Ajustado a mano:${d.cashAdjCents ? ` efectivo ${d.cashAdjCents > 0 ? '+' : '−'}${formatEuros(Math.abs(d.cashAdjCents))}` : ''}${d.cardAdjCents ? ` · tarjeta ${d.cardAdjCents > 0 ? '+' : '−'}${formatEuros(Math.abs(d.cardAdjCents))}` : ''}</span>` : `<span>Inicial ${openingLabel(d)} · esperado ${formatEuros(d.expectedCents)} · ${diffText(d.diffCents)}${d.note ? ` · ${esc(d.note)}` : ''}</span>`}
         <span hidden>💳 Tarjeta: app ${formatEuros(d.summary ? d.summary.cardSalesCents : 0)}${d.cardCountedCents !== null && d.cardCountedCents !== undefined ? ` · datáfono ${formatEuros(d.cardCountedCents)} · ${d.cardDiffCents === 0 ? '<span class="ok-text">✓ cuadra</span>' : `<span class="warn-text">${d.cardDiffCents > 0 ? 'sobran' : 'faltan'} ${formatEuros(Math.abs(d.cardDiffCents))}</span>`}` : ''}</span>
         ${d.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(d.editedAt)))} · ${timeLabel(d.editedAt)}${d.history && d.history.length ? ` · antes: contado ${formatEuros(d.history[d.history.length - 1].countedCents)}` : ''}</span>` : ''}
