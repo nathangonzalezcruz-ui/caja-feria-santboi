@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.37.0 · elegir qué sale en cada cocina';
+export const APP_VERSION = '0.38.0 · comparar días por horas';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2739,6 +2739,65 @@ function renderServed(st) {
 }
 
 // ---------- Estadísticas ----------
+const madridHourF = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', hour: '2-digit', hourCycle: 'h23' });
+const madridHour = iso => parseInt(madridHourF.format(new Date(iso)), 10) % 24;
+const CMP_COLORS = ['#2f7d55', '#3b6fd8', '#e07b28', '#9b4dca', '#c23b5a', '#1b9aaa', '#7a6a2f', '#555'];
+function hourModeToggle() {
+  const cum = state.hourCum;
+  return `<div class="seg hour-seg" role="group" aria-label="Cómo ver las ventas por hora">
+    <button class="seg-btn ${state.hourMode !== 'cmp' ? 'sel' : ''}" data-action="hour-mode" data-m="one">Un día</button>
+    <button class="seg-btn ${state.hourMode === 'cmp' ? 'sel' : ''}" data-action="hour-mode" data-m="cmp">Comparar días</button>
+    ${state.hourMode === 'cmp' ? `<span class="seg-gap"></span>
+    <button class="seg-btn ${!cum ? 'sel' : ''}" data-action="hour-cum" data-on="0">Por hora</button>
+    <button class="seg-btn ${cum ? 'sel' : ''}" data-action="hour-cum" data-on="1">Acumulado</button>` : ''}
+  </div>`;
+}
+/** Comparar días: una línea por jornada, euros por hora (o acumulados a lo largo del día). */
+function renderHourCompare() {
+  const days = [...state.days].filter(d => state.sales.some(s => s.dayId === d.id && s.status !== 'void' && !s.adjust))
+    .sort((a, b) => a.openedAt.localeCompare(b.openedAt));
+  const colorOf = d => CMP_COLORS[days.indexOf(d) % CMP_COLORS.length];
+  if (!state.cmpDays) state.cmpDays = days.slice(-3).map(d => d.id);
+  const sel = days.filter(d => state.cmpDays.includes(d.id));
+  const order = [...Array(24).keys()].map(i => (i + 6) % 24);
+  const series = sel.map(d => {
+    const byH = Array(24).fill(0);
+    for (const s of state.sales) if (s.dayId === d.id && s.status !== 'void' && !s.adjust) byH[madridHour(s.createdAt)] += s.totalCents;
+    return { d, byH };
+  });
+  const usedIdx = series.flatMap(x => order.map((h, i) => x.byH[h] ? i : -1)).filter(i => i >= 0);
+  const legend = days.map(d => `<button class="cmp-chip ${state.cmpDays.includes(d.id) ? 'on' : ''}" data-action="cmp-day" data-id="${d.id}">
+      <span class="dot" style="background:${colorOf(d)}"></span>${esc(dayLabel(dayKey(d.openedAt)).split(',')[0])} ${new Date(d.openedAt).getDate()}</button>`).join('');
+  let chart = '<p class="empty">Elige al menos un día.</p>';
+  if (series.length && usedIdx.length) {
+    const hrs = order.slice(Math.min(...usedIdx), Math.max(...usedIdx) + 1);
+    // Cada línea acaba en la última hora con ventas de ese día (un día a medias no cae a 0)
+    const vals = series.map(x => { let acc = 0; const last = Math.max(...hrs.map((h, i) => x.byH[h] ? i : -1));
+      return hrs.map((h, i) => i > last ? null : state.hourCum ? (acc += x.byH[h]) : x.byH[h]); });
+    const max = Math.max(...vals.flat().filter(v => v !== null), 1);
+    const W = 700, H = 280, L = 52, R = 14, T = 14, B = 34;
+    const xOf = i => hrs.length === 1 ? (L + W - R) / 2 : L + i * (W - L - R) / (hrs.length - 1);
+    const yOf = v => T + (H - T - B) * (1 - v / max);
+    const ticks = [0, 0.5, 1].map(f => Math.round(max * f));
+    chart = `<svg class="cmp-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Ventas por hora, comparando días">
+      ${ticks.map(t => `<line x1="${L}" x2="${W - R}" y1="${yOf(t)}" y2="${yOf(t)}" class="grid"/><text x="${L - 6}" y="${yOf(t) + 4}" text-anchor="end" class="ax">${Math.round(t / 100)}€</text>`).join('')}
+      ${hrs.map((h, i) => (hrs.length <= 14 || i % 2 === 0) ? `<text x="${xOf(i)}" y="${H - 10}" text-anchor="middle" class="ax">${pad2(h)}h</text>` : '').join('')}
+      ${series.map((x, si) => `<polyline fill="none" stroke="${colorOf(x.d)}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="${vals[si].map((v, i) => v === null ? '' : `${xOf(i)},${yOf(v)}`).join(' ')}"/>`).join('')}
+      ${series.map((x, si) => vals[si].map((v, i) => v === null ? '' : `<circle cx="${xOf(i)}" cy="${yOf(v)}" r="9" fill="${colorOf(x.d)}" fill-opacity="0" stroke="none" data-tip="${esc(dayLabel(dayKey(x.d.openedAt)).split(',')[0])} ${new Date(x.d.openedAt).getDate()} · ${pad2(hrs[i])}:00–${pad2((hrs[i] + 1) % 24)}:00 · ${state.hourCum ? 'acumulado ' : ''}${formatEuros(v)}"/><circle cx="${xOf(i)}" cy="${yOf(v)}" r="4" fill="${colorOf(x.d)}" stroke="#fff" stroke-width="2" pointer-events="none"/>`).join('')).join('')}
+    </svg>`;
+  }
+  const rows = series.map(x => { const tot = x.byH.reduce((a, b) => a + b, 0); const pk = x.byH.indexOf(Math.max(...x.byH));
+    return `<li><span class="dot" style="background:${colorOf(x.d)}"></span>${esc(dayLabel(dayKey(x.d.openedAt)))}: <strong>${formatEuros(tot)}</strong>${tot ? ` · hora punta ${pad2(pk)}:00` : ''}</li>`; }).join('');
+  return `
+    <section class="card">
+      <h2>Ventas por hora</h2>
+      ${hourModeToggle()}
+      <p class="hint">${state.hourCum ? 'Lo que se llevaba facturado a cada hora: así ves si hoy vas por delante o por detrás de otros días.' : 'Ingresos de cada hora en cada día.'} Toca los días para enseñarlos u ocultarlos, y un punto para ver la cifra.</p>
+      <div class="cmp-legend">${legend}</div>
+      ${chart}
+      ${rows ? `<ul class="cmp-tot">${rows}</ul>` : ''}
+    </section>`;
+}
 /** Fecha y hora local en el formato de <input type="datetime-local">. */
 function localInput(ms) { const d = new Date(ms); const p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; }
 function quickPeriod(h) {
@@ -2816,9 +2875,11 @@ function renderStats() {
 
   // Ventas por hora: barras verticales (un color: magnitud)
   const maxH = Math.max(...st.hours.map(h => h.income), 1);
-  const hoursChart = `
+  const cmpOn = state.hourMode === 'cmp';
+  const hoursChart = cmpOn ? renderHourCompare() : `
     <section class="card">
       <h2>Ventas por hora</h2>
+      ${hourModeToggle()}
       <p class="hint">Ingresos por franja horaria (hora de España). Toca una barra para ver el detalle.</p>
       <div class="vbars" role="img" aria-label="Ingresos por hora">
         ${st.hours.map(h => `
@@ -3158,6 +3219,9 @@ async function onClick(e) {
     case 'tt-cancel': state.ticketTextForm = null; render(); break;
     case 'tt-save': if (locked()) break; saveTicketText(); break;
     case 'reprint': { const s = state.sales.find(x => x.id === el.dataset.id) || (state.lastSale && state.lastSale.id === el.dataset.id ? state.lastSale : null); if (s) printSale(s, false); break; }
+    case 'hour-mode': state.hourMode = el.dataset.m; render(); break;
+    case 'hour-cum': state.hourCum = el.dataset.on === '1'; render(); break;
+    case 'cmp-day': { const ids = new Set(state.cmpDays || []); if (ids.has(el.dataset.id)) ids.delete(el.dataset.id); else ids.add(el.dataset.id); state.cmpDays = [...ids]; render(); break; }
     case 'stats-scope': state.statsScope = el.dataset.id || null; state.statsPeriod = null; render(); break;
     case 'stats-period': if (state.statsPeriod) { state.statsPeriod = null; render(); break; } state.statsPeriod = defaultPeriod(); render(); break;
     case 'period-quick': state.statsPeriod = quickPeriod(el.dataset.h); render(); break;

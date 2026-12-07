@@ -4,6 +4,7 @@
 const TZS = 'Europe/Madrid';
 const paysOf = s => (Array.isArray(s.payments) && s.payments.length ? s.payments : [{ method: s.method, amountCents: s.totalCents, tipCents: s.tipCents || 0 }]);
 const hourF = new Intl.DateTimeFormat('en-GB', { timeZone: TZS, hour: '2-digit', hourCycle: 'h23' });
+export const madridHour = iso => parseInt(hourF.format(new Date(iso)), 10) % 24;
 const dayF = new Intl.DateTimeFormat('en-CA', { timeZone: TZS, year: 'numeric', month: '2-digit', day: '2-digit' });
 
 /** sales: ventas (todas), expenses: gastos (todos), products: carta actual, days: jornadas.
@@ -32,7 +33,7 @@ export function computeStats(sales, expenses, products, days, scope = null) {
   if (used.length) {
     // franja continua desde la primera hasta la última hora con ventas (la feria puede pasar de medianoche)
     const hs = used.map(x => x.h);
-    const order = [...Array(24).keys()].map(i => (i + 12) % 24);           // empieza a las 12:00
+    const order = [...Array(24).keys()].map(i => (i + 6) % 24);            // empieza a las 6:00
     const idx = hs.map(h => order.indexOf(h));
     const from = Math.min(...idx), to = Math.max(...idx);
     hours = order.slice(from, to + 1).map(h => byHour[h]);

@@ -695,3 +695,17 @@ button.amount-box.active { border-color: var(--ink); }
 .close-row.clickable, .day-totals.clickable { cursor: pointer; }
 .close-row.clickable:active, .day-totals.clickable:active { background: #f1eee6; }
 .day-totals .link, .close-row .link { color: var(--green-dark, #1d6b45); font-weight: 700; text-decoration: underline; }
+.hour-seg { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 8px; }
+.hour-seg .seg-btn { min-height: 38px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-weight: 700; font-size: 14px; }
+.hour-seg .seg-btn.sel { background: var(--ink); color: #fff; border-color: var(--ink); }
+.hour-seg .seg-gap { width: 10px; }
+.cmp-legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.cmp-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: #888; font: inherit; font-size: 14px; font-weight: 600; }
+.cmp-chip.on { color: var(--ink); border-color: var(--ink); }
+.cmp-chip:not(.on) .dot { opacity: .3; }
+.dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
+.cmp-svg { width: 100%; height: auto; display: block; }
+.cmp-svg .grid { stroke: #e3ded3; stroke-width: 1; }
+.cmp-svg .ax { font-size: 13px; fill: #777; }
+.cmp-tot { list-style: none; padding: 0; margin: 10px 0 0; font-size: 14px; }
+.cmp-tot li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
