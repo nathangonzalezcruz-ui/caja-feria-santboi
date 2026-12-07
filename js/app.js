@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.36.0 · editar caja inicial';
+export const APP_VERSION = '0.37.0 · elegir qué sale en cada cocina';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -952,7 +952,8 @@ function lineStation(it) {
   return MAIN_ST;
 }
 /** ¿Esta línea se ve en la cocina «st»? La principal lo ve todo; las otras, solo lo suyo. */
-const inStation = (l, st) => st === MAIN_ST || lineSt(l) === st;
+const linePid = (s, l) => { const it = s && s.items && s.items[l.i]; return it ? baseId(it.productId || '') : ''; };
+const inStation = (l, st, s) => st === MAIN_ST ? !(state.kitchen.mainHide || []).includes(linePid(s, l)) : lineSt(l) === st;
 const lineSt = l => l.st && (state.kitchen.stations || []).some(x => x.id === l.st) ? l.st : MAIN_ST;
 function myStation() {
   const st = localGet('caja-cocina-puesto-' + state.business.id);
@@ -966,7 +967,12 @@ function renderStationsBlock() {
   return `
     <div class="stations">
       <h3>Cocinas</h3>
-      <p class="hint">Por ejemplo, una pantalla solo para los pinchos. «Cocina» sigue viéndolo todo; la otra ve solo los productos que marques. Lo que se tacha en una se tacha también en la otra.</p>
+      <p class="hint">Marca qué sale en cada pantalla de cocina. Un producto puede salir en las dos. Lo que se tacha en una se tacha también en la otra.</p>
+      <div class="station-box">
+        <div class="st-head"><strong>👨‍🍳 Cocina</strong></div>
+        <p class="hint">Qué sale en «Cocina»:</p>
+        <div class="st-prods">${state.products.filter(p => p.food).map(p => `<label class="chk"><input type="checkbox" class="st-main" data-pid="${esc(p.id)}" ${(state.kitchen.mainHide || []).includes(p.id) ? '' : 'checked'}> ${esc(p.name)}</label>`).join('') || '<span class="hint">No hay comida en la carta.</span>'}</div>
+      </div>
       ${extra.map(st => `
         <div class="station-box">
           <div class="st-head"><strong>👨‍🍳 ${esc(st.name)}</strong>
@@ -998,7 +1004,7 @@ function askStationDelete(id) {
     onConfirm: async () => {
       state.kitchen.stations = state.kitchen.stations.filter(x => x.id !== id);
       let touched = false;
-      for (const p of state.products) if (p.station === id) { delete p.station; touched = true; }
+      for (const p of state.products) if (p.station === id) { delete p.station; touched = true; state.kitchen.mainHide = (state.kitchen.mainHide || []).filter(x => x !== p.id); }
       if (touched) await saveProducts();
       state.modal = null; await saveKitchenCfg(); toast('Cocina quitada.');
     } };
@@ -1017,7 +1023,7 @@ function renderKitchen() {
   if (!state.kitchen.enabled) return '<p class="empty">La pantalla de cocina está desactivada en Ajustes.</p>';
   if (!state.salesLoaded) return '<div class="loading">Cargando comandas…</div>';
   const me = myStation(), sts = stations();
-  const mine = s => s.kitchen.lines.filter(l => inStation(l, me));
+  const mine = s => s.kitchen.lines.filter(l => inStation(l, me, s));
   const all = kitchenOrders().filter(s => mine(s).length);
   const pending = all.filter(s => mine(s).some(l => !l.done)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const doneAt = s => (s.kitchen.stDone && s.kitchen.stDone[me]) || s.kitchen.doneAt || s.createdAt;
@@ -1068,8 +1074,8 @@ function kitchenSettle(k) {
 function kitchenToggleLine(id, i) {
   kitchenPatch(id, k => { const l = k.lines.find(x => x.i === i); if (l) l.done = !l.done; return kitchenSettle(k); });
 }
-function kitchenAllDone(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me)) l.done = true; }); return kitchenSettle(k); }); }
-function kitchenUndo(id) { const me = myStation(); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me)) l.done = false; }); return kitchenSettle(k); }); }
+function kitchenAllDone(id) { const me = myStation(), s = state.sales.find(x => x.id === id); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me, s)) l.done = true; }); return kitchenSettle(k); }); }
+function kitchenUndo(id) { const me = myStation(), s = state.sales.find(x => x.id === id); kitchenPatch(id, k => { k.lines.forEach(l => { if (inStation(l, me, s)) l.done = false; }); return kitchenSettle(k); }); }
 
 // Sonido de comanda nueva (el navegador exige un toque para activar el audio).
 let kitchenAudio = null, kitchenSeen = null, kitchenTimer = null, wakeLock = null;
@@ -1092,7 +1098,7 @@ function beep() {
 function kitchenNoteSeen() {
   if (!state.kitchen.enabled) return;
   const me = myStation();
-  const ids = kitchenOrders().filter(s => s.kitchen.lines.some(l => inStation(l, me) && !l.done)).map(s => s.id);
+  const ids = kitchenOrders().filter(s => s.kitchen.lines.some(l => inStation(l, me, s) && !l.done)).map(s => s.id);
   if (kitchenSeen && state.view === 'kitchen' && ids.some(id => !kitchenSeen.has(id))) { beep(); }
   kitchenSeen = new Set([...(kitchenSeen || []), ...ids]);
 }
@@ -3330,6 +3336,10 @@ function onInput(e) {
 function onChange(e) {
   const t = e.target;
   if ((t.id === 'perFrom' || t.id === 'perTo') && state.statsPeriod) { if (t.value) state.statsPeriod = { ...state.statsPeriod, [t.id === 'perFrom' ? 'from' : 'to']: t.value }; render(); return; }
+  if (t.classList && t.classList.contains('st-main')) {
+    if (!locked()) { const h = new Set(state.kitchen.mainHide || []); if (t.checked) h.delete(t.dataset.pid); else h.add(t.dataset.pid); state.kitchen.mainHide = [...h]; saveKitchenCfg(); }
+    return;
+  }
   if (t.classList && t.classList.contains('st-prod')) { if (!locked()) toggleStationProduct(t.dataset.st, t.dataset.pid, t.checked); return; }
   if (t.dataset.field && t.dataset.id) {
     updateProductField(t.dataset.id, t.dataset.field, t.type === 'checkbox' ? t.checked : t.value, t);
@@ -3662,7 +3672,7 @@ function refreshFromRemote() {
   if (v('edition')) state.edition = v('edition');
   state.editions = v('editions') || [];
   const pr = v('printing'); state.printing = { enabled: !!(pr && pr.enabled), always: !!(pr && pr.always) };
-  const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [] };
+  const kc = v('kitchen'); state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [], mainHide: (kc && kc.mainHide) || [] };
   state.fiscal = v('fiscal') || null;
   state.profiles = v('profiles') || [];
   state.ticketText = v('ticketText') || null;
@@ -3725,7 +3735,7 @@ async function loadBusiness() {
     state.ticketText = (await db.kvGet('ticketText')) || null;
     state.profileId = null;     // con perfiles, al abrir siempre se elige quién está
     const kc = await db.kvGet('kitchen');
-    state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [] };
+    state.kitchen = { enabled: !!(kc && kc.enabled), stations: (kc && kc.stations) || [], mainHide: (kc && kc.mainHide) || [] };
     state.kitchenOnly = state.kitchen.enabled && localGet('caja-cocina-' + state.business.id) === '1';
     if (state.kitchenOnly) state.view = 'kitchen';
     const days = await db.kvGet('days');
