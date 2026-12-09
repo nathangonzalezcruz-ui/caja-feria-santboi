@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.39.0 · combos en el Excel';
+export const APP_VERSION = '0.40.0 · gastos en cajas cerradas';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -1945,6 +1945,7 @@ function renderEditDay() {
       <button class="amount-box ${f.field !== 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="cash"><span class="ab-label">Efectivo de este día (sin la caja inicial)</span>
         <span class="ab-value"><span id="dayVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></button>
       <p class="diff-line">Según las ventas: ${formatEuros(mo.cashSales)} · ${vs(cash, mo.cashSales)}</p>
+      <button class="btn small" data-action="day-add-expense" data-id="${d.id}">+ Apuntar un gasto pagado con esta caja</button>
       ${inBox !== null ? `<p class="hint">Con la caja inicial (${formatEuros(opening)})${mo.real.cashOutCents ? ` y los gastos pagados de la caja (−${formatEuros(mo.real.cashOutCents)})` : ''}, en la caja tendría que haber <strong>${formatEuros(inBox)}</strong>.</p>` : ''}
       <h3 class="edit-sub">💳 Cobrado con tarjeta</h3>
       <button class="amount-box ${f.field === 'card' ? 'active' : ''}" data-action="day-edit-field" data-f="card"><span class="ab-label">Tarjeta de este día (lo que dice el datáfono)</span>
@@ -2071,14 +2072,15 @@ async function saveExpense() {
   const partner = f.partnerId === CAJA ? { id: CAJA, name: 'Caja' } : state.partners.find(p => p.id === f.partnerId);
   const exp = { id: 'g-' + uuid(), partnerId: partner.id, partnerName: partner.name, amountCents: parseEuros(f.text),
     concept: f.concept.trim(), createdAt: new Date().toISOString(), status: 'valid', voidedAt: null, voidReason: '',
-    dayId: partner.id === CAJA ? (currentDay()?.id || null) : null };
+    dayId: partner.id === CAJA ? (expenseDayId(f) || null) : null };
   state.expenses.push(exp);
   try {
     await db.kvSet('expenses', state.expenses);
+    await refreshClosedDay(exp.dayId);
     if (partner.id !== CAJA) { state.me = partner.id; db.kvSet('me', state.me).catch(() => {}); }
     state.expenseForm = { partnerId: partner.id === CAJA ? (state.me || null) : partner.id, text: '', concept: '', saving: false };
     toast(partner.id === CAJA
-      ? `Gasto de caja guardado: ${formatEuros(exp.amountCents)} · ${exp.concept}${exp.dayId ? ' (se descontará al hacer caja)' : ''}`
+      ? `Gasto de caja guardado: ${formatEuros(exp.amountCents)} · ${exp.concept}${exp.dayId ? (state.days.find(d => d.id === exp.dayId)?.closedAt ? ' · cierre de esa jornada actualizado' : ' (se descontará al hacer caja)') : ''}`
       : `Gasto guardado: ${partner.name} · ${formatEuros(exp.amountCents)} · ${exp.concept}`);
   } catch (err) {
     state.expenses = state.expenses.filter(x => x !== exp);
@@ -2086,6 +2088,31 @@ async function saveExpense() {
     showError('NO se ha guardado el gasto: ' + err.message);
   }
   render();
+}
+/** Jornada a la que va un gasto pagado con la caja: la abierta por defecto, o una ya cerrada. */
+function expenseDayId(f) {
+  if (f.dayId && state.days.some(d => d.id === f.dayId)) return f.dayId;
+  return currentDay()?.id || null;
+}
+function renderExpenseDayPick(f) {
+  const ds = [...state.days].sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+  const sel = expenseDayId(f);
+  if (!ds.length) return '<p class="notice caja-notice">No hay ninguna jornada: este gasto resta del beneficio, pero no se descontará de ningún cierre de caja.</p>';
+  const d = ds.find(x => x.id === sel);
+  return `<p class="sub">¿De qué caja ha salido?</p>
+      <div class="who day-pick">${ds.map(x => `<button class="who-btn ${x.id === sel ? 'sel' : ''}" data-action="exp-day" data-id="${x.id}">${esc(dayLabel(dayKey(x.openedAt)).split(',')[0])} ${new Date(x.openedAt).getDate()}${x.closedAt ? ' · cerrada' : ' · abierta'}</button>`).join('')}</div>
+      <p class="notice caja-notice">${!d ? 'No hay ninguna jornada abierta: si el dinero salió de la caja de un día ya cerrado, elige ese día; si no, solo restará del beneficio.' : d.closedAt ? 'Jornada ya cerrada: al guardar se recalcula su cierre de caja (lo que debería haber) y se descuenta del beneficio.' : 'Pagado con dinero de la caja: se descontará de lo que debería haber al finalizar el día.'}</p>`;
+}
+/** Tras añadir o cambiar un gasto de caja de una jornada cerrada, recalcula su cierre. */
+async function refreshClosedDay(dayId) {
+  const d = dayId && state.days.find(x => x.id === dayId && x.closedAt); if (!d) return;
+  if (!state.salesLoaded) { state.sales = await db.getAllSales(); state.salesLoaded = true; }
+  const sm = daySummary(d, state.sales, state.expenses);
+  const adjusted = d.cashAdjCents !== undefined;                 // editado a mano: el efectivo ya está fijado
+  Object.assign(d, { summary: sm, expectedCents: sm.expectedCashCents,
+    countedCents: adjusted ? sm.expectedCashCents : d.countedCents,
+    diffCents: (adjusted ? sm.expectedCashCents : d.countedCents) - sm.expectedCashCents });
+  await saveDays();
 }
 function askVoidExpense(id) {
   const e = state.expenses.find(x => x.id === id);
@@ -2100,7 +2127,7 @@ function askVoidExpense(id) {
       if (cur && cur.status !== 'void') {
         const prev = { ...cur };
         Object.assign(cur, { status: 'void', voidedAt: new Date().toISOString() });
-        try { await db.kvSet('expenses', state.expenses); toast('Gasto anulado.'); }
+        try { await db.kvSet('expenses', state.expenses); await refreshClosedDay(cur.dayId); toast('Gasto anulado.'); }
         catch (err) { Object.assign(cur, prev); showError('No se ha podido anular: ' + err.message); }
       }
       state.voiding = false; state.modal = null; render();
@@ -2125,7 +2152,7 @@ function renderExpenses() {
       <p class="sub">¿Quién ha pagado?</p>
       <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
         <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-who" data-id="${CAJA}">💰 Caja</button></div>
-      ${f.partnerId === CAJA ? `<p class="notice caja-notice">${currentDay() ? 'Pagado con dinero de la caja: se descontará de lo que debería haber al finalizar el día.' : 'No hay ninguna jornada abierta: este gasto resta del beneficio, pero no se descontará de ningún cierre de caja.'}</p>` : ''}
+      ${f.partnerId === CAJA ? renderExpenseDayPick(f) : ''}
       <div class="amount-box active"><span class="ab-label">Importe</span>
         <span class="ab-value"><span id="expVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
       ${renderKeypad()}
@@ -2204,7 +2231,7 @@ function renderExpenseEdit() {
       <p class="sub">¿Quién ha pagado?</p>
       <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-edit-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
         <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-edit-who" data-id="${CAJA}">💰 Caja</button></div>
-      ${d && d.closedAt ? '<p class="notice">Este gasto es de una jornada ya cerrada: el cierre de caja guardado no cambia, pero el reparto sí.</p>' : ''}
+      ${d && d.closedAt ? '<p class="notice">Este gasto es de una jornada ya cerrada: al guardar se recalcula su cierre de caja.</p>' : ''}
       <div class="amount-box active"><span class="ab-label">Importe</span>
         <span class="ab-value"><span id="editVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
       ${renderKeypad()}
@@ -2233,6 +2260,7 @@ async function saveEditExpense() {
   });
   try {
     await db.kvSet('expenses', state.expenses);
+    await refreshClosedDay(e.dayId);
     state.expenseEdit = null;
     toast('Gasto actualizado.');
   } catch (err) {
@@ -3200,6 +3228,9 @@ async function onClick(e) {
     case 'cash-target': state.draft.cash.target = el.dataset.t; saveDraft(); render(); break;
     case 'key': cashKey(el.dataset.k); break;
     case 'day-open': openDay(); break;
+    case 'day-add-expense': if (locked()) break; state.dayForm = null; state.view = 'settings'; state.setSec = 'gastos';
+      state.expenseForm = { ...newExpenseForm(), partnerId: CAJA, dayId: el.dataset.id }; loadSales(); render(); break;
+    case 'exp-day': if (!state.expenseForm) state.expenseForm = newExpenseForm(); state.expenseForm.dayId = el.dataset.id; render(); break;
     case 'exp-who': if (!state.expenseForm) state.expenseForm = newExpenseForm(); state.expenseForm.partnerId = el.dataset.id; render(); break;
     case 'exp-save': saveExpense(); break;
     case 'export-excel': exportExcel(); break;
