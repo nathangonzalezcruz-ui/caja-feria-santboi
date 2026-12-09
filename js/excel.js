@@ -255,6 +255,49 @@ export function buildWorkbook(ExcelJS, data) {
     { totals: ['loose', 'combo', 'total'], subtitle: 'El dinero de cada combo cuenta en el propio combo (hoja Productos); aquí solo se cuentan unidades.' });
   }
 
+  // --- Combos: cuántos se venden, con qué y qué se elige ---
+  if (anyCombo) {
+    const prodName = new Map((products || []).map(p => [p.id, p.name]));
+    const comboName = it => prodName.get(String(it.productId).split('|')[0]) || String(it.name).replace(/\s*\(.*\)$/, '');
+    const lleva = it => (it.components || []).map(c => `${c.qty > 1 ? c.qty + '× ' : ''}${c.name}`).join(' + ');
+    const nDays = dayIndex.size;
+    const combos = new Map(), choices = new Map();
+    let comboUnits = 0, comboIncome = 0;
+    for (const s of valid) for (const it of s.items) {
+      if (!it.components || !it.components.length) continue;
+      const name = comboName(it), dn = dayIndex.get(s.dayId) || 0;
+      const c = combos.get(name) || { name, units: 0, income: 0, orders: 0, perDay: Array(nDays + 1).fill(0), lleva: new Map() };
+      c.units += it.qty; c.income += it.lineTotalCents; c.orders += 1; c.perDay[dn] += it.qty;
+      const ll = lleva(it); c.lleva.set(ll, (c.lleva.get(ll) || 0) + it.qty);
+      combos.set(name, c);
+      const elec = it.choice && it.choice.names && it.choice.names.length ? it.choice.names.join(' + ') : '— (sin elegir nada)';
+      const k = name + '|' + elec;
+      const e = choices.get(k) || { name, elec, lleva: ll, units: 0, income: 0 };
+      e.units += it.qty; e.income += it.lineTotalCents; choices.set(k, e);
+      comboUnits += it.qty; comboIncome += it.lineTotalCents;
+    }
+    const dayCols = [...Array(nDays).keys()].map(i => ({ key: 'd' + (i + 1), header: `Jornada ${i + 1}`, width: 11 }));
+    tableSheet(wb, 'Combos', 'Combos vendidos: cuántos, cuánto dinero y qué llevan', [
+      { key: 'rank', header: '#', width: 5 }, { key: 'name', header: 'Combo', width: 22 },
+      { key: 'units', header: 'Vendidos', width: 10 }, { key: 'income', header: 'Ingresos', width: 13, fmt: EUR },
+      { key: 'avg', header: 'Precio medio', width: 13, fmt: EUR }, { key: 'share', header: '% de los combos', width: 15, fmt: '0%' },
+      ...dayCols, { key: 'lleva', header: 'Qué lleva', width: 60 },
+    ], [...combos.values()].sort((a, b) => b.units - a.units || b.income - a.income).map((c, i) => ({
+      rank: i + 1, name: c.name, units: c.units, income: eur(c.income), avg: c.units ? eur(Math.round(c.income / c.units)) : null,
+      share: comboUnits ? c.units / comboUnits : 0,
+      ...Object.fromEntries(dayCols.map((d, j) => [d.key, c.perDay[j + 1]])),
+      lleva: [...c.lleva.entries()].sort((a, b) => b[1] - a[1]).map(([t, n]) => c.lleva.size > 1 ? `${t} (${n})` : t).join(' · '),
+    })), { totals: ['units', 'income', ...dayCols.map(d => d.key)],
+      subtitle: `En total ${comboUnits} combos (${(comboIncome / 100).toFixed(2).replace('.', ',')} €). «Jornada» = cada día de feria. Ordenados de más a menos vendido.` });
+    tableSheet(wb, 'Combos por elección', 'Qué eligió la gente dentro de cada combo', [
+      { key: 'name', header: 'Combo', width: 22 }, { key: 'elec', header: 'Elección', width: 34 },
+      { key: 'units', header: 'Veces', width: 9 }, { key: 'pct', header: '% dentro del combo', width: 17, fmt: '0%' },
+      { key: 'income', header: 'Ingresos', width: 13, fmt: EUR }, { key: 'lleva', header: 'Lleva', width: 60 },
+    ], [...choices.values()].sort((a, b) => a.name.localeCompare(b.name) || b.units - a.units).map(e => ({
+      ...e, pct: combos.get(e.name).units ? e.units / combos.get(e.name).units : 0, income: eur(e.income),
+    })), { totals: ['units', 'income'], subtitle: 'Sirve para saber qué opción gusta más en los combos que dejan elegir (por ejemplo, caña o vermut).' });
+  }
+
   // --- Por día y hora ---
   const byDH = new Map();
   for (const s of valid) {
