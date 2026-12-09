@@ -148,7 +148,8 @@ export function buildWorkbook(ExcelJS, data) {
       ['Gastos pagados por los socios', eur(st.partnerExpensesCents), EUR, 'Se les devuelve en el reparto'],
       ['Gastos pagados con dinero de la caja', eur(st.cashBoxCents), EUR, 'No se devuelven a nadie'],
       ['Beneficio de las ventas (ventas − todos los gastos)', eur(st.productProfitCents), EUR],
-      ['Beneficio total a repartir (con propinas)', eur(st.profitCents), EUR, st.profitCents < 0 ? 'Pérdida: se reparte según los porcentajes' : ''],
+      ['Dinero a repartir (efectivo + tarjeta)', eur(st.totalToShare), EUR, 'Ventas + propinas − gastos pagados con la caja. Es la suma de lo que se lleva cada socio'],
+      ['Beneficio total a repartir (con propinas)', eur(st.profitCents), EUR, st.profitCents < 0 ? 'Pérdida: se reparte según los porcentajes' : 'Lo que se reparte por porcentajes, después de devolver a cada socio lo que pagó'],
       ['Coste de los productos vendidos (estimado)', costMissing ? null : eur(knownCost), EUR, costMissing ? 'Incompleto: faltan costes por unidad (ver hoja Productos). Solo orientativo.' : 'Orientativo; el reparto usa los gastos reales'],
     ] },
     { title: 'Caja', rows: [
@@ -350,8 +351,12 @@ export function buildWorkbook(ExcelJS, data) {
     totals: ['pct', 'paid', 'profit', 'tips', 'gain', 'receives'], totalsLabel: 'Total',
   });
   const base = 3 + st.rows.length + 3;
-  [['Ventas de productos', st.productsCents], ['Propinas', st.tipsCents], ['Gastos pagados por socios', -st.partnerExpensesCents], ['Gastos pagados con la caja', -st.cashBoxCents], ['Beneficio total a repartir', st.profitCents]].forEach(([l, v], i) => {
-    const row = ws.getRow(base + i); row.getCell(1).value = l; row.getCell(3).value = eur(v); row.getCell(3).numFmt = EUR; row.getCell(1).font = { bold: i === 4 }; row.getCell(3).font = { bold: i === 4 };
+  [['Ventas', st.productsCents], ['Propinas', st.tipsCents], ['Gastos pagados con dinero de la caja', -st.cashBoxCents], ['DINERO A REPARTIR (efectivo + tarjeta)', st.totalToShare, true],
+   [null], ['Se reparte así:'], ['1. Se devuelve a los socios lo que pagaron', st.partnerExpensesCents], [st.profitCents >= 0 ? '2. Beneficio (por porcentajes)' : '2. Pérdida (por porcentajes)', st.profitCents],
+   ['TOTAL QUE OS LLEVÁIS', st.partnerExpensesCents + st.profitCents, true]].forEach(([l, v, bold], i) => {
+    const row = ws.getRow(base + i); if (l === null) return;
+    row.getCell(1).value = l; row.getCell(1).font = { bold: !!bold };
+    if (v !== undefined) { row.getCell(3).value = eur(v); row.getCell(3).numFmt = EUR; row.getCell(3).font = { bold: !!bold }; }
   });
 
   // --- Carta (para el año que viene) ---

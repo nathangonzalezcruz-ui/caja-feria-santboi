@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.41.0 · cuadrar el reparto';
+export const APP_VERSION = '0.41.1 · reparto más claro';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2322,18 +2322,21 @@ function renderSettlement() {
   if (!state.salesLoaded) return '<section class="card"><h2>Reparto final</h2><p class="empty">Calculando…</p></section>';
   const r = settle(state.partners, state.sales, state.expenses);
   const descuadre = state.days.filter(d => d.closedAt).reduce((a, d) => a + (d.diffCents || 0), 0);
-  const profitLabel = r.profitCents >= 0 ? 'Beneficio a repartir' : 'Pérdida a repartir';
-  return `
+    return `
   <section class="card" id="settlement">
     <h2>Reparto final</h2>
     ${currentDay() ? '<p class="notice">Hay una jornada abierta: el reparto cambiará con las próximas ventas y gastos.</p>' : ''}
     <dl class="cash-sum">
-      <div><dt>Ventas de productos (${r.salesCount})</dt><dd>${formatEuros(r.productsCents)}</dd></div>
-      <div><dt>Gastos pagados por socios</dt><dd>− ${formatEuros(r.partnerExpensesCents)}</dd></div>
-      <div><dt>Gastos pagados con la caja</dt><dd>− ${formatEuros(r.cashBoxCents)}</dd></div>
-      <div><dt>Beneficio de las ventas</dt><dd>${formatEuros(r.productProfitCents)}</dd></div>
-      <div><dt>Propinas (total)</dt><dd>+ ${formatEuros(r.tipsCents)}</dd></div>
-      <div class="change"><dt>${profitLabel}</dt><dd class="${r.profitCents < 0 ? 'neg' : ''}">${formatEuros(r.profitCents)}</dd></div>
+      <div><dt>Ventas (${r.salesCount})</dt><dd>${formatEuros(r.productsCents)}</dd></div>
+      ${r.tipsCents ? `<div><dt>Propinas</dt><dd>+ ${formatEuros(r.tipsCents)}</dd></div>` : ''}
+      ${r.cashBoxCents ? `<div><dt>Gastos pagados con dinero de la caja</dt><dd>− ${formatEuros(r.cashBoxCents)}</dd></div>` : ''}
+      <div class="change"><dt>Dinero a repartir</dt><dd class="${r.totalToShare < 0 ? 'neg' : ''}">${formatEuros(r.totalToShare)}</dd></div>
+    </dl>
+    <p class="hint">Es el dinero que tenéis (efectivo + tarjeta). Se reparte así:</p>
+    <dl class="cash-sum">
+      <div><dt>1. Se devuelve a cada socio lo que pagó de su bolsillo</dt><dd>${formatEuros(r.partnerExpensesCents)}</dd></div>
+      <div><dt>2. ${r.profitCents >= 0 ? 'Beneficio: se reparte por porcentajes' : 'Pérdida: se reparte por porcentajes'}</dt><dd class="${r.profitCents < 0 ? 'neg' : ''}">${formatEuros(r.profitCents)}</dd></div>
+      <div class="change"><dt>Total que os lleváis</dt><dd>${formatEuros(r.partnerExpensesCents + r.profitCents)}</dd></div>
     </dl>
     ${r.cashBoxCents || state.expenses.some(e => e.partnerId === CAJA) ? `<button class="settle-row caja-row" data-action="partner-detail" data-id="${CAJA}"><div class="sr-head"><strong>💰 Gastos de caja</strong><span class="sr-more">Ver gastos ›</span></div><div class="sr-break">${formatEuros(r.cashBoxCents)} pagados con dinero de la caja: restan del beneficio, no se devuelven a nadie.</div></button>` : ''}
     <div class="settle-list">${r.rows.map(x => `
@@ -2347,7 +2350,7 @@ function renderSettlement() {
     <p class="${r.check ? 'ok-text' : 'warn-text'}">${r.check ? `✓ Cuadra al céntimo: entre todos os lleváis ${formatEuros(r.totalToShare - r.orphanCents)} = ventas + propinas${r.cashBoxCents ? ' − gastos pagados con la caja' : ''}${r.orphanCents ? ' − gastos de socios eliminados' : ''}.` : '⚠ El reparto no cuadra: revisa los datos.'}</p>
     ${renderMoneyCheck(r)}
     ${r.orphanExpenses.length ? `<p class="warn-text">Hay ${r.orphanExpenses.length} gasto(s) de personas que ya no están en la lista de socios (${formatEuros(r.orphanCents)}). No se reparten: vuelve a añadir al socio en Ajustes o anula esos gastos.</p>` : ''}
-    <p class="hint">Cómo se calcula: beneficio = ventas + propinas − todos los gastos (de socios y de caja). Cada socio recupera lo que pagó de su bolsillo y se lleva su porcentaje del beneficio (o asume su porcentaje de la pérdida).
+    <p class="hint">Beneficio = ventas + propinas − todos los gastos (los pagados por socios y los pagados con la caja). Cada socio recupera lo que pagó de su bolsillo y se lleva su porcentaje del beneficio (o asume su porcentaje de la pérdida).
       Los céntimos que no se pueden dividir exacto se asignan para que la suma cuadre.
       ${descuadre ? `<br>Los cierres de caja acumulan un descuadre de ${descuadre > 0 ? '+' : '−'}${formatEuros(Math.abs(descuadre))}: el reparto usa lo registrado en las ventas, no lo contado.` : ''}</p>
   </section>`;
