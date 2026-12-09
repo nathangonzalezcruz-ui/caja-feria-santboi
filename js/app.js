@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.40.0 · gastos en cajas cerradas';
+export const APP_VERSION = '0.41.0 · cuadrar el reparto';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2271,6 +2271,53 @@ async function saveEditExpense() {
   render();
 }
 
+/** Para cuadrar el dinero contado con el reparto: separa efectivo y tarjeta, avisa de cajas iniciales y de ventas de días raros. */
+function renderMoneyCheck(r) {
+  const valid = state.sales.filter(s => s.status !== 'void');
+  const pays = valid.flatMap(s => paymentsOf(s));
+  const sumM = (m, f) => pays.filter(p => p.method === m).reduce((a, p) => a + f(p), 0);
+  const cashSales = sumM('cash', p => p.amountCents), cashTips = sumM('cash', p => p.tipCents || 0);
+  const cardSales = sumM('card', p => p.amountCents), cardTips = sumM('card', p => p.tipCents || 0);
+  const cashShould = cashSales + cashTips - r.cashBoxCents;
+  const cardShould = cardSales + cardTips;
+  const daysSorted = [...state.days].sort((a, b) => a.openedAt.localeCompare(b.openedAt));
+  const lastDay = daysSorted[daysSorted.length - 1];
+  const lastOpening = lastDay && !lastDay.openingSkipped ? lastDay.openingCents : 0;
+  // Ventas por fecha, para descubrir días de prueba o ventas sueltas
+  const byDate = new Map();
+  for (const s of valid) {
+    const k = dayKey(s.createdAt);
+    const g = byDate.get(k) || { k, n: 0, cash: 0, card: 0, noDay: 0 };
+    for (const p of paymentsOf(s)) { if (p.method === 'cash') g.cash += p.amountCents + (p.tipCents || 0); else g.card += p.amountCents + (p.tipCents || 0); }
+    if (!s.adjust) g.n += 1;
+    if (!s.dayId || !state.days.some(d => d.id === s.dayId)) g.noDay += 1;
+    byDate.set(k, g);
+  }
+  const dates = [...byDate.values()].sort((a, b) => a.k.localeCompare(b.k));
+  const noDay = dates.reduce((a, g) => a + g.noDay, 0);
+  const small = dates.filter(g => g.n > 0 && g.n < 15);
+  return `
+    <div class="money-check">
+      <h3>¿Cómo cuadrar el dinero contado con el reparto?</h3>
+      <p class="hint">El reparto (${formatEuros(r.totalToShare)}) es la suma de dos sitios distintos:</p>
+      <dl class="cash-sum">
+        <div><dt>💶 Efectivo que debería haber (sin cajas iniciales)</dt><dd>${formatEuros(cashShould)}</dd></div>
+        <div class="sub-row"><dt>ventas en efectivo ${formatEuros(cashSales)}${cashTips ? ` + propinas ${formatEuros(cashTips)}` : ''}${r.cashBoxCents ? ` − gastos pagados con la caja ${formatEuros(r.cashBoxCents)}` : ''}</dt><dd></dd></div>
+        <div><dt>💳 Tarjeta (en el datáfono / banco)</dt><dd>${formatEuros(cardShould)}</dd></div>
+        <div class="change"><dt>Total = reparto</dt><dd>${formatEuros(cashShould + cardShould)}</dd></div>
+      </dl>
+      <ul class="check-list">
+        <li><strong>La tarjeta no está en la caja.</strong> Al contar billetes y monedas compara con ${formatEuros(cashShould)}, no con ${formatEuros(r.totalToShare)}. Los ${formatEuros(cardShould)} de tarjeta los ingresa SumUp en el banco, quitando su comisión (por eso llega algo menos).</li>
+        ${lastOpening ? `<li><strong>Caja inicial:</strong> si en lo contado está el cambio con el que se empezó (el último día, ${formatEuros(lastOpening)}), réstalo: ese dinero no es de la feria.</li>` : ''}
+        ${r.partnerExpensesCents ? `<li><strong>Gastos pagados por los socios</strong> (${formatEuros(r.partnerExpensesCents)}): ese dinero no salió de la caja; en el reparto se les devuelve a ellos.</li>` : ''}
+        ${noDay ? `<li class="warn-text">Hay ${noDay} venta(s) que no son de ninguna jornada. Pueden ser pruebas: míralas en el Historial.</li>` : ''}
+        ${small.length ? `<li class="warn-text">Días con muy pocas ventas (¿pruebas?): ${small.map(g => `${esc(dayLabel(g.k))} (${g.n})`).join(', ')}. Si eran pruebas, anula esas ventas para que no cuenten.</li>` : ''}
+      </ul>
+      <table class="by-date"><thead><tr><th>Día</th><th>Ventas</th><th>Efectivo</th><th>Tarjeta</th></tr></thead><tbody>
+        ${dates.map(g => `<tr><td>${esc(dayLabel(g.k))}</td><td>${g.n}</td><td>${formatEuros(g.cash)}</td><td>${formatEuros(g.card)}</td></tr>`).join('')}
+      </tbody></table>
+    </div>`;
+}
 function renderSettlement() {
   if (!state.salesLoaded) return '<section class="card"><h2>Reparto final</h2><p class="empty">Calculando…</p></section>';
   const r = settle(state.partners, state.sales, state.expenses);
@@ -2298,6 +2345,7 @@ function renderSettlement() {
       </button>`).join('')}
     </div>
     <p class="${r.check ? 'ok-text' : 'warn-text'}">${r.check ? `✓ Cuadra al céntimo: entre todos os lleváis ${formatEuros(r.totalToShare - r.orphanCents)} = ventas + propinas${r.cashBoxCents ? ' − gastos pagados con la caja' : ''}${r.orphanCents ? ' − gastos de socios eliminados' : ''}.` : '⚠ El reparto no cuadra: revisa los datos.'}</p>
+    ${renderMoneyCheck(r)}
     ${r.orphanExpenses.length ? `<p class="warn-text">Hay ${r.orphanExpenses.length} gasto(s) de personas que ya no están en la lista de socios (${formatEuros(r.orphanCents)}). No se reparten: vuelve a añadir al socio en Ajustes o anula esos gastos.</p>` : ''}
     <p class="hint">Cómo se calcula: beneficio = ventas + propinas − todos los gastos (de socios y de caja). Cada socio recupera lo que pagó de su bolsillo y se lleva su porcentaje del beneficio (o asume su porcentaje de la pérdida).
       Los céntimos que no se pueden dividir exacto se asignan para que la suma cuadre.

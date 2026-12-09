@@ -709,3 +709,11 @@ button.amount-box.active { border-color: var(--ink); }
 .cmp-svg .ax { font-size: 13px; fill: #777; }
 .cmp-tot { list-style: none; padding: 0; margin: 10px 0 0; font-size: 14px; }
 .cmp-tot li { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.money-check { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+.money-check h3 { margin: 0 0 6px; font-size: 17px; }
+.money-check .sub-row dt { font-size: 13px; color: #666; font-weight: 400; padding-left: 10px; }
+.check-list { padding-left: 18px; margin: 10px 0; font-size: 14px; line-height: 1.45; }
+.check-list li { margin: 6px 0; }
+.by-date { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+.by-date th, .by-date td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.by-date th:first-child, .by-date td:first-child { text-align: left; }
