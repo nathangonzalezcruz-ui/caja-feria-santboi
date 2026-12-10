@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.41.1 · reparto más claro';
+export const APP_VERSION = '0.42.0 · historial con totales ocultos';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2318,6 +2318,10 @@ function renderMoneyCheck(r) {
       </tbody></table>
     </div>`;
 }
+/** El historial no enseña los totales del día ni los cierres hasta que se pide (por si hay gente delante). */
+function totalsToggle() {
+  return `<button class="btn totals-toggle ${state.histTotals ? '' : 'off'}" data-action="hist-totals">${state.histTotals ? '🙈 Ocultar totales y cierres de caja' : '👁 Ver totales y cierres de caja'}</button>`;
+}
 function renderSettlement() {
   if (!state.salesLoaded) return '<section class="card"><h2>Reparto final</h2><p class="empty">Calculando…</p></section>';
   const r = settle(state.partners, state.sales, state.expenses);
@@ -3065,7 +3069,7 @@ const shortId = id => id.slice(0, 8).toUpperCase();
 function renderHistory() {
   if (!state.salesLoaded) return '<div class="loading">Cargando historial…</div>';
   const sales = [...state.sales].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (!sales.length) return `<div class="history">${renderDaysHistory()}<p class="empty">Todavía no hay ventas registradas.</p></div>`;
+  if (!sales.length) return `<div class="history">${totalsToggle()}${state.histTotals ? renderDaysHistory() : ''}<p class="empty">Todavía no hay ventas registradas.</p></div>`;
   const days = [...new Set(sales.map(s => dayKey(s.createdAt)))];
   if (state.histDay && !days.includes(state.histDay)) state.histDay = null;
   const shownDays = state.histDay ? [state.histDay] : days;
@@ -3085,7 +3089,7 @@ function renderHistory() {
     return `
     <section class="day">
       <h3 class="day-head">${esc(dayLabel(day))}</h3>
-      <div class="day-totals ${locked() ? '' : 'clickable'}" ${locked() ? '' : `data-action="hist-edit-day" data-day="${esc(day)}" role="button" tabindex="0" aria-label="Editar efectivo y tarjeta de este día"`}>
+      ${!state.histTotals ? '' : `<div class="day-totals ${locked() ? '' : 'clickable'}" ${locked() ? '' : `data-action="hist-edit-day" data-day="${esc(day)}" role="button" tabindex="0" aria-label="Editar efectivo y tarjeta de este día"`}>
         <div class="dt-main"><span>${validReal.length} ${validReal.length === 1 ? 'venta' : 'ventas'} ${m === 'card' ? 'con tarjeta' : m === 'cash' ? 'en efectivo' : (valid.length === 1 ? 'válida' : 'válidas')}</span><strong>${formatEuros(income)}</strong></div>
         ${m === 'all' ? `
         <div class="dt-split">
@@ -3093,7 +3097,7 @@ function renderHistory() {
           <span class="mbadge card">💳 Tarjeta ${cardV.length} · <b>${formatEuros(sumOf(valid, s => amt(s, 'card')))}</b></span>
         </div>` : ''}
         <div class="dt-extra">Propinas ${formatEuros(tips)}${voided ? ` · <span class="void-txt">${voided} anulada(s), no cuentan</span>` : ''}${locked() ? '' : ' · <span class="link">✏️ Editar</span>'}</div>
-      </div>
+      </div>`}
       <ul class="sales">${list.map(s => `
         <li><button class="sale-row ${s.status === 'void' ? 'is-void' : ''}" data-action="open-sale" data-id="${esc(s.id)}">
           <span class="s-time">${s.orderNo ? `<b class="s-no">#${s.orderNo}</b> ` : ''}${timeLabel(s.createdAt)}</span>
@@ -3118,7 +3122,8 @@ function renderHistory() {
     </div>
     <p class="hint">Toca una venta para ver el detalle o anularla. Las ventas anuladas se conservan, marcadas, y no cuentan en totales ni estadísticas.</p>
     ${groups.trim() ? groups : `<p class="empty">No hay ventas ${m === 'card' ? 'con tarjeta' : 'en efectivo'}${state.histDay ? ' ese día' : ''}.</p>`}
-    ${renderDaysHistory()}
+    ${totalsToggle()}
+    ${state.histTotals ? renderDaysHistory() : ''}
   </div>`;
 }
 
@@ -3391,6 +3396,7 @@ async function onClick(e) {
     case 'day-close-cancel': state.dayForm = null; render(); break;
     case 'day-closed-ok': state.dayForm = null; render(); break;
     case 'day-edit-start': if (locked()) break; startEditDay(el.dataset.id); break;
+    case 'hist-totals': state.histTotals = !state.histTotals; render(); break;
     case 'hist-edit-day': editDayFromHistory(el.dataset.day); break;
     case 'day-edit-cancel': state.dayForm = null; render(); break;
     case 'day-edit-save': saveEditDay(); break;

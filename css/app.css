@@ -717,3 +717,5 @@ button.amount-box.active { border-color: var(--ink); }
 .by-date { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
 .by-date th, .by-date td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line); }
 .by-date th:first-child, .by-date td:first-child { text-align: left; }
+.totals-toggle { display: block; width: 100%; margin: 0 0 12px; min-height: 44px; font-weight: 700; }
+.totals-toggle.off { background: #f1eee6; }
