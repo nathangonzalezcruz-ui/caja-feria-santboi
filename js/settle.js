@@ -14,6 +14,7 @@ export function allocate(total, pctsBp) {
 
 /** partners: [{id, name, pctBp}], sales: ventas (se ignoran las anuladas), expenses: gastos (se ignoran los anulados). */
 export const CAJA = 'caja';   // gastos pagados con dinero de la caja: restan beneficio, no se devuelven a nadie
+export const PEND = 'pendiente';   // gastos aún sin pagar: restan beneficio y se reserva el dinero para pagarlos
 
 export function settle(partners, sales, expenses) {
   const validSales = sales.filter(s => s.status !== 'void');
@@ -29,7 +30,8 @@ export function settle(partners, sales, expenses) {
   const tipShares = allocate(tipsCents, pcts);
   const known = new Set(partners.map(p => p.id));
   const cashBoxCents = validExp.filter(e => e.partnerId === CAJA).reduce((a, e) => a + e.amountCents, 0);   // pagado con dinero de la caja
-  const orphanExpenses = validExp.filter(e => e.partnerId !== CAJA && !known.has(e.partnerId));
+  const pendingCents = validExp.filter(e => e.partnerId === PEND).reduce((a, e) => a + e.amountCents, 0);   // aún por pagar
+  const orphanExpenses = validExp.filter(e => e.partnerId !== CAJA && e.partnerId !== PEND && !known.has(e.partnerId));
 
   const rows = partners.map((p, i) => {
     const paidCents = validExp.filter(e => e.partnerId === p.id).reduce((a, e) => a + e.amountCents, 0);
@@ -38,11 +40,13 @@ export function settle(partners, sales, expenses) {
       gainCents: profitShares[i] + tipShares[i], receivesCents };
   });
   // Dinero que queda para repartir: lo obtenido (efectivo neto + tarjeta) menos lo que ya salió de la caja para gastos.
-  const totalToShare = productsCents + tipsCents - cashBoxCents;
+  // Los pendientes de pago también se apartan: ese dinero no es para repartir, es para pagarlos.
+  const totalToShare = productsCents + tipsCents - cashBoxCents - pendingCents;
   return {
     productsCents, tipsCents, expensesCents, productProfitCents, profitCents, totalToShare,
-    salesCount: validSales.length, expensesCount: validExp.length, rows, orphanExpenses, cashBoxCents,
-    partnerExpensesCents: expensesCents - cashBoxCents,
+    salesCount: validSales.length, expensesCount: validExp.length, rows, orphanExpenses, cashBoxCents, pendingCents,
+    pendingCount: validExp.filter(e => e.partnerId === PEND).length,
+    partnerExpensesCents: expensesCents - cashBoxCents - pendingCents,
     orphanCents: orphanExpenses.reduce((a, e) => a + e.amountCents, 0),
     // Comprobación: lo que se llevan todos = dinero obtenido (menos gastos de socios que ya no existen)
     check: rows.reduce((a, r) => a + r.receivesCents, 0) === totalToShare - orphanExpenses.reduce((a, e) => a + e.amountCents, 0),

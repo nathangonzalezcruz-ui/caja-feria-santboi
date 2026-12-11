@@ -1,7 +1,7 @@
 import { parseEuros, formatEuros, centsToInput, priceOrder, computeCash, paymentsOf, splitEqual } from './money.js';
 import * as db from './db.js';
 import { dayKey, dayLabel, timeLabel, fullLabel } from './time.js';
-import { settle, CAJA } from './settle.js';
+import { settle, CAJA, PEND } from './settle.js';
 import { buildWorkbook } from './excel.js';
 import { computeStats } from './stats.js';
 import * as printer from './print.js';
@@ -11,7 +11,7 @@ const CLOUD = !window.__CAJA_PREVIEW && (!['localhost', '127.0.0.1'].includes(lo
 let cloud = null;                                   // módulo cargado bajo demanda
 async function loadCloud() { if (!cloud) cloud = await import('./cloud.js'); return cloud; }
 
-export const APP_VERSION = '0.42.0 · historial con totales ocultos';
+export const APP_VERSION = '0.43.0 · gastos pendientes de pago';
 
 // Carta inicial. Los precios y costes empiezan PENDIENTES (null), nunca a cero.
 const INITIAL_NAMES = [
@@ -2057,19 +2057,25 @@ function newExpenseForm() {
   const me = state.partners.some(p => p.id === state.me) ? state.me : null;
   return { partnerId: me, text: '', concept: '', saving: false };
 }
+/** Quién paga un gasto: un socio, la caja, o nadie todavía (pendiente). */
+function payerOf(id) {
+  if (id === CAJA) return { id: CAJA, name: 'Caja' };
+  if (id === PEND) return { id: PEND, name: 'Pendiente' };
+  return state.partners.find(p => p.id === id);
+}
 function expenseFormValid() {
   const f = state.expenseForm;
   if (!f) return false;
   const c = parseEuros(f.text);
-  return !!f.partnerId && (f.partnerId === CAJA || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
+  return !!f.partnerId && (f.partnerId === CAJA || f.partnerId === PEND || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
 }
 async function saveExpense() {
   const f = state.expenseForm;
   if (!f || f.saving) return;                          // evita doble pulsación
-  if (!expenseFormValid()) { toast('Indica quién ha pagado, el importe y de qué es el gasto.', 'error'); return; }
+  if (!expenseFormValid()) { toast('Indica quién ha pagado (o si está pendiente), el importe y de qué es el gasto.', 'error'); return; }
   f.saving = true;
   const btn = document.getElementById('expSave'); if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
-  const partner = f.partnerId === CAJA ? { id: CAJA, name: 'Caja' } : state.partners.find(p => p.id === f.partnerId);
+  const partner = payerOf(f.partnerId);
   const exp = { id: 'g-' + uuid(), partnerId: partner.id, partnerName: partner.name, amountCents: parseEuros(f.text),
     concept: f.concept.trim(), createdAt: new Date().toISOString(), status: 'valid', voidedAt: null, voidReason: '',
     dayId: partner.id === CAJA ? (expenseDayId(f) || null) : null };
@@ -2135,7 +2141,7 @@ function askVoidExpense(id) {
   };
   render();
 }
-const partnerName = e => e.partnerId === CAJA ? '💰 Caja' : (state.partners.find(p => p.id === e.partnerId)?.name || `${e.partnerName} (ya no es socio)`);
+const partnerName = e => e.partnerId === PEND ? '⏳ Pendiente de pago' : e.partnerId === CAJA ? '💰 Caja' : (state.partners.find(p => p.id === e.partnerId)?.name || `${e.partnerName} (ya no es socio)`);
 
 function renderExpenses() {
   if (!state.expenseForm) state.expenseForm = newExpenseForm();
@@ -2149,9 +2155,11 @@ function renderExpenses() {
     <section class="card">
       <h2>Apuntar un gasto</h2>
       <p class="hint">Si lo ha pagado un socio de su bolsillo, se le devuelve en el reparto. Si se ha pagado con dinero de la caja, no se devuelve a nadie y se descuenta al hacer caja.</p>
-      <p class="sub">¿Quién ha pagado?</p>
+      <p class="sub">¿Está pagado? ¿Quién lo ha pagado?</p>
       <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
-        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-who" data-id="${CAJA}">💰 Caja</button></div>
+        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-who" data-id="${CAJA}">💰 Caja</button>
+        <button class="who-btn pend ${f.partnerId === PEND ? 'sel' : ''}" data-action="exp-who" data-id="${PEND}">⏳ Pendiente de pago</button></div>
+      ${f.partnerId === PEND ? '<p class="notice caja-notice">Todavía no se ha pagado. Cuenta como gasto y en el reparto se aparta ese dinero para pagarlo. Cuando se pague, toca «Marcar como pagado» en la lista y elige quién lo pagó.</p>' : ''}
       ${f.partnerId === CAJA ? renderExpenseDayPick(f) : ''}
       <div class="amount-box active"><span class="ab-label">Importe</span>
         <span class="ab-value"><span id="expVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
@@ -2161,13 +2169,15 @@ function renderExpenses() {
     </section>
     <section class="card">
       <h2>Gastos apuntados</h2>
-      <p class="sub">Total: <strong>${formatEuros(totalExp)}</strong> · ${[...state.partners, { id: CAJA, name: '💰 Caja' }].map(p => `${esc(p.name)} ${formatEuros(active.filter(e => e.partnerId === p.id).reduce((a, e) => a + e.amountCents, 0))}`).join(' · ')}</p>
+      ${active.some(e => e.partnerId === PEND) ? `<p class="pend-total">⏳ Pendiente de pagar: <strong>${formatEuros(active.filter(e => e.partnerId === PEND).reduce((a, e) => a + e.amountCents, 0))}</strong> (${active.filter(e => e.partnerId === PEND).length})</p>` : ''}
+      <p class="sub">Total: <strong>${formatEuros(totalExp)}</strong> · ${[...state.partners, { id: CAJA, name: '💰 Caja' }, { id: PEND, name: '⏳ Pendiente' }].map(p => `${esc(p.name)} ${formatEuros(active.filter(e => e.partnerId === p.id).reduce((a, e) => a + e.amountCents, 0))}`).join(' · ')}</p>
       ${list.length ? `<ul class="sales">${list.map(e => `
         <li class="exp-row ${e.status === 'void' ? 'is-void' : ''}">
           <span class="e-main"><strong>${esc(partnerName(e))}</strong> · ${esc(e.concept)}</span>
           <span class="e-amt">${formatEuros(e.amountCents)}</span>
           <span class="e-date">${esc(dayLabel(dayKey(e.createdAt)))} · ${timeLabel(e.createdAt)}</span>
-          ${e.status === 'void' ? '<span class="tag void">ANULADO</span>' : `<span class="e-acts"><button class="link e-edit" data-action="exp-edit" data-id="${e.id}">Editar</button><button class="link e-void" data-action="exp-void" data-id="${e.id}">Anular</button></span>`}
+          ${e.status !== 'void' && e.partnerId === PEND ? '<span class="tag pend">PENDIENTE</span>' : ''}
+          ${e.status === 'void' ? '<span class="tag void">ANULADO</span>' : `<span class="e-acts">${e.partnerId === PEND ? `<button class="link e-paid" data-action="exp-mark-paid" data-id="${e.id}">✓ Marcar como pagado</button>` : ''}<button class="link e-edit" data-action="exp-edit" data-id="${e.id}">Editar</button><button class="link e-void" data-action="exp-void" data-id="${e.id}">Anular</button></span>`}
           ${e.editedAt ? `<span class="e-edited">Editado ${esc(dayLabel(dayKey(e.editedAt)))} · ${timeLabel(e.editedAt)}${e.history && e.history.length ? ` · antes: ${esc(e.history[e.history.length - 1].prevLabel)}` : ''}</span>` : ''}
         </li>`).join('')}</ul>` : '<p class="empty">Todavía no hay gastos.</p>'}
     </section>
@@ -2211,10 +2221,10 @@ function startEditExpense(id) {
 function editValid() {
   const f = state.expenseEdit; if (!f) return false;
   const c = parseEuros(f.text);
-  return (f.partnerId === CAJA || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
+  return (f.partnerId === CAJA || f.partnerId === PEND || state.partners.some(p => p.id === f.partnerId)) && c !== null && c > 0 && f.concept.trim().length > 0;
 }
 function expenseLabel(partnerId, amountCents, concept) {
-  const who = partnerId === CAJA ? 'Caja' : (state.partners.find(p => p.id === partnerId)?.name || 'socio eliminado');
+  const who = partnerId === PEND ? 'Pendiente de pago' : partnerId === CAJA ? 'Caja' : (state.partners.find(p => p.id === partnerId)?.name || 'socio eliminado');
   return `${who} · ${formatEuros(amountCents)} · ${concept}`;
 }
 function renderExpenseEdit() {
@@ -2226,11 +2236,13 @@ function renderExpenseEdit() {
   return `
   <div class="overlay edit-layer">
     <div class="detail" role="dialog" aria-label="Editar gasto">
-      <div class="detail-head"><h2>Editar gasto</h2><button class="btn ghost" data-action="exp-edit-cancel">Cancelar</button></div>
+      <div class="detail-head"><h2>${f.markPaid ? 'Marcar como pagado' : 'Editar gasto'}</h2><button class="btn ghost" data-action="exp-edit-cancel">Cancelar</button></div>
       <p class="muted">Apuntado ${esc(dayLabel(dayKey(e.createdAt)))} · ${timeLabel(e.createdAt)}. Ahora: ${esc(expenseLabel(e.partnerId, e.amountCents, e.concept))}</p>
-      <p class="sub">¿Quién ha pagado?</p>
+      <p class="sub">${f.markPaid ? '¿Quién lo ha pagado?' : '¿Está pagado? ¿Quién lo ha pagado?'}</p>
       <div class="who">${state.partners.map(p => `<button class="who-btn ${f.partnerId === p.id ? 'sel' : ''}" data-action="exp-edit-who" data-id="${p.id}">${esc(p.name)}</button>`).join('')}
-        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-edit-who" data-id="${CAJA}">💰 Caja</button></div>
+        <button class="who-btn caja ${f.partnerId === CAJA ? 'sel' : ''}" data-action="exp-edit-who" data-id="${CAJA}">💰 Caja</button>
+        ${f.markPaid ? '' : `<button class="who-btn pend ${f.partnerId === PEND ? 'sel' : ''}" data-action="exp-edit-who" data-id="${PEND}">⏳ Pendiente de pago</button>`}</div>
+      ${f.partnerId === CAJA && e.partnerId === PEND ? '<p class="notice">Se descontará de la caja de la jornada abierta (si no hay ninguna abierta, solo del reparto).</p>' : ''}
       ${d && d.closedAt ? '<p class="notice">Este gasto es de una jornada ya cerrada: al guardar se recalcula su cierre de caja.</p>' : ''}
       <div class="amount-box active"><span class="ab-label">Importe</span>
         <span class="ab-value"><span id="editVal">${esc(f.text)}</span>${f.text ? ' €' : '<span class="ph">0,00 €</span>'}</span></div>
@@ -2243,7 +2255,7 @@ function renderExpenseEdit() {
 async function saveEditExpense() {
   const f = state.expenseEdit;
   if (!f || f.saving) return;                       // evita doble pulsación
-  if (!editValid()) { toast('Indica quién ha pagado, el importe y de qué es el gasto.', 'error'); return; }
+  if (!editValid()) { toast('Indica quién ha pagado (o si está pendiente), el importe y de qué es el gasto.', 'error'); return; }
   const e = state.expenses.find(x => x.id === f.id);
   if (!e || e.status === 'void') { state.expenseEdit = null; render(); return; }
   const amount = parseEuros(f.text), concept = f.concept.trim();
@@ -2252,17 +2264,19 @@ async function saveEditExpense() {
   const prev = { ...e, history: [...(e.history || [])] };
   const now = new Date().toISOString();
   const entry = { at: now, prev: { partnerId: e.partnerId, amountCents: e.amountCents, concept: e.concept }, prevLabel: expenseLabel(e.partnerId, e.amountCents, e.concept) };
-  const partner = f.partnerId === CAJA ? { id: CAJA, name: 'Caja' } : state.partners.find(p => p.id === f.partnerId);
+  const partner = payerOf(f.partnerId);
+  const wasPending = e.partnerId === PEND;
   Object.assign(e, {
     partnerId: partner.id, partnerName: partner.name, amountCents: amount, concept, editedAt: now, updatedAt: now,
     history: [...(e.history || []), entry],
-    dayId: partner.id === CAJA ? (e.dayId || dayAt(e.createdAt)?.id || null) : e.dayId || null,
+    dayId: partner.id === CAJA ? (wasPending ? (currentDay()?.id || null) : (e.dayId || dayAt(e.createdAt)?.id || null)) : partner.id === PEND ? null : e.dayId || null,
+    ...(wasPending && partner.id !== PEND ? { paidAt: now } : {}),
   });
   try {
     await db.kvSet('expenses', state.expenses);
     await refreshClosedDay(e.dayId);
     state.expenseEdit = null;
-    toast('Gasto actualizado.');
+    toast(f.markPaid ? `Marcado como pagado (${partner.id === CAJA ? 'con la caja' : partner.name}).` : 'Gasto actualizado.');
   } catch (err) {
     Object.assign(e, prev);
     f.saving = false;
@@ -2304,7 +2318,8 @@ function renderMoneyCheck(r) {
         <div><dt>💶 Efectivo que debería haber (sin cajas iniciales)</dt><dd>${formatEuros(cashShould)}</dd></div>
         <div class="sub-row"><dt>ventas en efectivo ${formatEuros(cashSales)}${cashTips ? ` + propinas ${formatEuros(cashTips)}` : ''}${r.cashBoxCents ? ` − gastos pagados con la caja ${formatEuros(r.cashBoxCents)}` : ''}</dt><dd></dd></div>
         <div><dt>💳 Tarjeta (en el datáfono / banco)</dt><dd>${formatEuros(cardShould)}</dd></div>
-        <div class="change"><dt>Total = reparto</dt><dd>${formatEuros(cashShould + cardShould)}</dd></div>
+        ${r.pendingCents ? `<div><dt>⏳ Hay que guardar para pagos pendientes</dt><dd>− ${formatEuros(r.pendingCents)}</dd></div>` : ''}
+        <div class="change"><dt>Total = reparto</dt><dd>${formatEuros(cashShould + cardShould - r.pendingCents)}</dd></div>
       </dl>
       <ul class="check-list">
         <li><strong>La tarjeta no está en la caja.</strong> Al contar billetes y monedas compara con ${formatEuros(cashShould)}, no con ${formatEuros(r.totalToShare)}. Los ${formatEuros(cardShould)} de tarjeta los ingresa SumUp en el banco, quitando su comisión (por eso llega algo menos).</li>
@@ -2334,9 +2349,10 @@ function renderSettlement() {
       <div><dt>Ventas (${r.salesCount})</dt><dd>${formatEuros(r.productsCents)}</dd></div>
       ${r.tipsCents ? `<div><dt>Propinas</dt><dd>+ ${formatEuros(r.tipsCents)}</dd></div>` : ''}
       ${r.cashBoxCents ? `<div><dt>Gastos pagados con dinero de la caja</dt><dd>− ${formatEuros(r.cashBoxCents)}</dd></div>` : ''}
+      ${r.pendingCents ? `<div><dt>⏳ Apartado para gastos pendientes de pago (${r.pendingCount})</dt><dd>− ${formatEuros(r.pendingCents)}</dd></div>` : ''}
       <div class="change"><dt>Dinero a repartir</dt><dd class="${r.totalToShare < 0 ? 'neg' : ''}">${formatEuros(r.totalToShare)}</dd></div>
     </dl>
-    <p class="hint">Es el dinero que tenéis (efectivo + tarjeta). Se reparte así:</p>
+    <p class="hint">Es el dinero que tenéis (efectivo + tarjeta)${r.pendingCents ? `, quitando los ${formatEuros(r.pendingCents)} que hay que guardar para pagar lo pendiente` : ''}. Se reparte así:</p>
     <dl class="cash-sum">
       <div><dt>1. Se devuelve a cada socio lo que pagó de su bolsillo</dt><dd>${formatEuros(r.partnerExpensesCents)}</dd></div>
       <div><dt>2. ${r.profitCents >= 0 ? 'Beneficio: se reparte por porcentajes' : 'Pérdida: se reparte por porcentajes'}</dt><dd class="${r.profitCents < 0 ? 'neg' : ''}">${formatEuros(r.profitCents)}</dd></div>
@@ -3374,6 +3390,7 @@ async function onClick(e) {
     case 'xl-download': downloadExcel(); break;
     case 'exp-void': askVoidExpense(el.dataset.id); break;
     case 'exp-edit': startEditExpense(el.dataset.id); break;
+    case 'exp-mark-paid': startEditExpense(el.dataset.id); if (state.expenseEdit) { state.expenseEdit.markPaid = true; state.expenseEdit.partnerId = null; render(); } break;
     case 'exp-edit-who': state.expenseEdit.partnerId = el.dataset.id; render(); break;
     case 'exp-edit-save': saveEditExpense(); break;
     case 'exp-edit-cancel': state.expenseEdit = null; render(); break;

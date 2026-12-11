@@ -719,3 +719,7 @@ button.amount-box.active { border-color: var(--ink); }
 .by-date th:first-child, .by-date td:first-child { text-align: left; }
 .totals-toggle { display: block; width: 100%; margin: 0 0 12px; min-height: 44px; font-weight: 700; }
 .totals-toggle.off { background: #f1eee6; }
+.who-btn.pend.sel { background: #b7791f; border-color: #b7791f; color: #fff; }
+.tag.pend { background: #fdf0d5; color: #8a5a00; }
+.pend-total { background: #fdf0d5; color: #6b4600; padding: 8px 12px; border-radius: 10px; margin: 0 0 8px; }
+.link.e-paid { color: var(--green-dark, #1d6b45); font-weight: 700; }

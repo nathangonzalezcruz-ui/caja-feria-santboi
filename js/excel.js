@@ -328,7 +328,7 @@ export function buildWorkbook(ExcelJS, data) {
   })), { subtitle: 'Cifras guardadas en el momento del cierre. Diferencia = contado − debería haber.', totals: ['diff', 'card'] });
 
   // --- Gastos ---
-  const pName = e => e.partnerId === 'caja' ? 'Caja (dinero de la caja)' : (partners.find(p => p.id === e.partnerId)?.name || `${e.partnerName} (ya no es socio)`);
+  const pName = e => e.partnerId === 'pendiente' ? 'PENDIENTE DE PAGO' : e.partnerId === 'caja' ? 'Caja (dinero de la caja)' : (partners.find(p => p.id === e.partnerId)?.name || `${e.partnerName} (ya no es socio)`);
   tableSheet(wb, 'Gastos', 'Gastos (de socios y pagados con la caja)', [
     { key: 'date', header: 'Fecha', width: 17, fmt: 'dd/mm/yyyy hh:mm' }, { key: 'who', header: 'Pagado por', width: 18 },
     { key: 'concept', header: 'Concepto', width: 40 }, { key: 'amount', header: 'Importe', width: 12, fmt: EUR }, { key: 'status', header: 'Estado', width: 11 },
@@ -351,7 +351,7 @@ export function buildWorkbook(ExcelJS, data) {
     totals: ['pct', 'paid', 'profit', 'tips', 'gain', 'receives'], totalsLabel: 'Total',
   });
   const base = 3 + st.rows.length + 3;
-  [['Ventas', st.productsCents], ['Propinas', st.tipsCents], ['Gastos pagados con dinero de la caja', -st.cashBoxCents], ['DINERO A REPARTIR (efectivo + tarjeta)', st.totalToShare, true],
+  [['Ventas', st.productsCents], ['Propinas', st.tipsCents], ['Gastos pagados con dinero de la caja', -st.cashBoxCents], ['Apartado para gastos pendientes de pago', -(st.pendingCents || 0)], ['DINERO A REPARTIR (efectivo + tarjeta)', st.totalToShare, true],
    [null], ['Se reparte así:'], ['1. Se devuelve a los socios lo que pagaron', st.partnerExpensesCents], [st.profitCents >= 0 ? '2. Beneficio (por porcentajes)' : '2. Pérdida (por porcentajes)', st.profitCents],
    ['TOTAL QUE OS LLEVÁIS', st.partnerExpensesCents + st.profitCents, true]].forEach(([l, v, bold], i) => {
     const row = ws.getRow(base + i); if (l === null) return;
